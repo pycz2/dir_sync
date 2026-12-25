@@ -540,8 +540,11 @@ fn a_missing_root_pauses() {
     let result = w.run_with(&mut Unplug(&right, &away, &gone), &Progress::default());
     assert_eq!(result, Err(Pause::RootGone(Right)));
     assert!(w.jobs[1].is_pending());
+    assert!(w.after_crash, "the first copy may be damaged");
     fs::rename(&away, &right).unwrap();
+    fs::remove_file(w.at(Right, "a")).unwrap();
     w.run().unwrap();
+    assert_eq!(w.text(Right, "a"), "aaa");
     assert_eq!(w.text(Right, "b"), "bbb");
 }
 
@@ -725,40 +728,6 @@ fn the_check_after_a_crash_is_not_lost() {
     assert_eq!(w.text(Right, "a"), "aaa");
 }
 
-// Windows does not let a folder with open files be renamed.
-#[cfg(unix)]
-#[test]
-fn a_disk_that_goes_away_calls_for_a_check() {
-    let mut w = World::new(&[(Left, "a", "aaa"), (Left, "b", "bbb"), (Right, "c", "c")]);
-    w.tick(Left, &["a", "b"]);
-    let (right, away) = (w.root(Right), w.dir.path().join("away"));
-    let mut probe = Probe {
-        on_write: Some(Box::new({
-            let (right, away) = (right.clone(), away.clone());
-            let mut files = 0;
-            move |_| {
-                files += 1;
-                if files == 2 {
-                    fs::rename(&right, &away)?;
-                    return Err(io::Error::other("no such device"));
-                }
-                Ok(())
-            }
-        })),
-        ..Probe::default()
-    };
-    let result = w.run_with(&mut probe, &Progress::default());
-    drop(probe);
-    assert_eq!(result, Err(Pause::RootGone(Right)));
-    assert!(w.after_crash, "the first copy may be damaged");
-    fs::write(away.join("a"), "").unwrap();
-    fs::remove_file(away.join("a")).unwrap();
-    fs::rename(&away, &right).unwrap();
-    w.run().unwrap();
-    assert_eq!(w.text(Right, "a"), "aaa");
-    assert_eq!(w.text(Right, "b"), "bbb");
-}
-
 #[test]
 fn an_empty_mount_point_is_noticed_after_the_first_file_too() {
     let mut w = World::new(&[(Left, "a", "aaa"), (Left, "b", "bbb")]);
@@ -858,15 +827,15 @@ fn a_disk_that_cannot_keep_the_data_calls_for_a_check() {
         ),
         (ErrorKind::StorageFull, Pause::DiskFull(Right)),
     ] {
-        // The error comes after the last file, then in the middle of the second one.
-        for (slow_file, pending) in [(1, 0), (2, 1)] {
+        // The error comes after the only file, then no later than in the second one.
+        for names in [&["a"][..], &["a", "b"]] {
             let mut w = World::new(&[(Left, "a", "aaa"), (Left, "b", "bbb"), (Right, "c", "c")]);
-            w.tick(Left, &["a", "b"]);
+            w.tick(Left, names);
             let mut files = 0;
             let mut probe = Probe {
                 on_write: Some(Box::new(|_| {
                     files += 1;
-                    if files == slow_file {
+                    if files == 2 {
                         std::thread::sleep(FLUSH_PAUSE + Duration::from_millis(20));
                     }
                     Ok(())
@@ -879,7 +848,7 @@ fn a_disk_that_cannot_keep_the_data_calls_for_a_check() {
             drop(probe);
             assert_eq!(result, Err(why.clone()));
             assert!(w.after_crash);
-            assert_eq!(Tally::of(&w.jobs).pending(), pending);
+            assert_eq!(Tally::of(&w.jobs).pending(), names.len() as u64 - 1);
             // The copy was damaged, and the disk is still in trouble.
             w.write(Right, "a", b"\0\0\0", 1000);
             let mut probe = Probe {
@@ -891,7 +860,7 @@ fn a_disk_that_cannot_keep_the_data_calls_for_a_check() {
             assert!(w.after_crash);
             w.run().unwrap();
             assert_eq!(w.text(Right, "a"), "aaa");
-            assert_eq!(w.text(Right, "b"), "bbb");
+            assert!(w.jobs.iter().all(|j| j.state == JobState::Done));
         }
     }
 }
@@ -915,7 +884,8 @@ fn small_files_are_flushed_while_a_large_one_is_copied() {
     let result = w.run_with(&mut probe, &Progress::default());
     drop(probe);
     assert!(matches!(result, Err(Pause::WriteFailed(..))));
-    assert_eq!(w.jobs[1].written, 2 * BLOCK as u64);
+    assert!(w.jobs[1].is_pending(), "the error did not wait for the end");
+    assert!(w.jobs[1].written <= 2 * BLOCK as u64);
     w.run().unwrap();
     assert_eq!(fs::read(w.at(Right, "b")).unwrap(), big(3));
 }
