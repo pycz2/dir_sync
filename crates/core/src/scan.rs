@@ -2,7 +2,7 @@
 
 use std::fs::{self, DirEntry, Metadata};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::UNIX_EPOCH;
@@ -19,6 +19,8 @@ pub struct Entry {
     pub name: String,
     pub meta: Meta,
     pub block: Option<Block>,
+    /// Where a symbolic link points.
+    pub link: Option<PathBuf>,
     /// `None` for anything but a directory.
     pub children: Option<Vec<Entry>>,
 }
@@ -104,6 +106,7 @@ impl Walker<'_> {
             name,
             meta: Meta { size: 0, mtime: 0 },
             block: bad_name.then_some(Block::BadName),
+            link: None,
             children: None,
         };
         let meta = match entry.metadata() {
@@ -118,6 +121,7 @@ impl Walker<'_> {
         let kind = meta.file_type();
         if kind.is_symlink() {
             out.block = Some(Block::Symlink);
+            out.link = fs::read_link(entry.path()).ok();
         } else if kind.is_dir() {
             out.children = Some(match self.dir(&entry.path(), &rel) {
                 Ok(children) => children,
@@ -216,6 +220,8 @@ mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         let block = |name: &str| entries.iter().find(|e| e.name == name).unwrap().block;
         assert_eq!(block("link"), Some(Block::Symlink));
+        let link = entries.iter().find(|e| e.name == "link").unwrap();
+        assert_eq!(link.link.as_deref(), Some(Path::new("nowhere")));
         assert_eq!(block("sock"), Some(Block::Special));
         if !issues.is_empty() {
             // Root can read everything, so there is nothing to check for it.

@@ -64,6 +64,54 @@ pub fn free_space(path: &Path) -> Option<u64> {
     fs4::available_space(path).ok()
 }
 
+/// Makes sure that everything written to the disk of `path` is really on it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn flush_disk(path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "macos")]
+    unsafe fn flush(fd: i32) -> i32 {
+        unsafe extern "C" {
+            fn fsync_volume_np(fd: i32, flags: i32) -> i32;
+        }
+        const FULL_AND_WAIT: i32 = 1 | 2;
+        unsafe { fsync_volume_np(fd, FULL_AND_WAIT) }
+    }
+    #[cfg(target_os = "linux")]
+    use libc::syncfs as flush;
+
+    let folder = fs::File::open(path)?;
+    // SAFETY: the descriptor is open until the end of this function.
+    if unsafe { flush(folder.as_raw_fd()) } == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        // Some network and foreign disks cannot do this.
+        Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY | libc::ENOSYS | libc::EPERM) => Ok(()),
+        _ => Err(err),
+    }
+}
+
+/// Windows lets only administrators do this. It writes files out within seconds anyway.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn flush_disk(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Creates the missing folders between `root` and `dir`, but never `root` itself.
+pub fn make_dirs(root: &Path, dir: &Path) -> io::Result<()> {
+    if dir == root || dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        make_dirs(root, parent)?;
+    }
+    match fs::create_dir(dir) {
+        Err(_) if dir.is_dir() => Ok(()),
+        result => result,
+    }
+}
+
 /// Identifies the volume, to notice when a disk goes away.
 #[cfg(unix)]
 pub fn volume_id(path: &Path) -> io::Result<u64> {
@@ -169,6 +217,24 @@ mod tests {
         assert!(free_space(dir.path()).unwrap() > 0);
         assert!(volume_id(dir.path()).is_ok());
         assert!(volume_id(&dir.path().join("none")).is_err());
+        flush_disk(dir.path()).unwrap();
+        #[cfg(unix)]
+        assert!(flush_disk(&dir.path().join("none")).is_err());
+    }
+
+    #[test]
+    fn folders_are_made_below_the_root_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        assert!(make_dirs(&root, &root.join("a/b")).is_err());
+        assert!(!root.exists());
+        fs::create_dir(&root).unwrap();
+        make_dirs(&root, &root.join("a/b")).unwrap();
+        make_dirs(&root, &root.join("a/b")).unwrap();
+        make_dirs(&root, &root).unwrap();
+        assert!(root.join("a/b").is_dir());
+        fs::write(root.join("file"), "").unwrap();
+        assert!(make_dirs(&root, &root.join("file/c")).is_err());
     }
 
     #[test]

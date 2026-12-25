@@ -1,5 +1,7 @@
 //! What will be copied where, with undo and redo.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Kind, NO_NODE, NodeId, Side, Status, Tree};
@@ -195,9 +197,19 @@ impl Plan {
 
     /// Repeats choices from an earlier session where they still make sense.
     pub fn inherit(&mut self, tree: &Tree, old: &[(String, Side)]) -> Option<&Action> {
-        let wanted = old
-            .iter()
-            .filter_map(|(path, side)| Some((tree.find(path)?, *side, true)));
+        let old: HashMap<&str, Side> = old.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+        if old.is_empty() {
+            return None;
+        }
+        let choice = |id| old.get(tree.display_path(id).as_str()).copied();
+        let wanted = ids(tree).filter_map(|id| {
+            let side = choice(id)?;
+            // Two different files have become one with two names. Which name to
+            // keep is a new question.
+            let pair = tree.node(id).pair;
+            let unclear = pair != NO_NODE && choice(pair).is_some();
+            (!unclear).then_some((id, side, true))
+        });
         self.record(tree, wanted.collect(), Label::Inherited)
     }
 
@@ -447,6 +459,20 @@ mod tests {
         p.inherit(&t, &old.map(|(path, side)| (path.to_string(), side)))
             .unwrap();
         assert_eq!((ticked(&p, Left), ticked(&p, Right)), (vec![1], vec![3]));
+        assert!(Plan::new(8).inherit(&t, &[]).is_none());
+    }
+
+    #[test]
+    fn two_old_ticks_do_not_turn_into_a_rename() {
+        let t = sample();
+        let pair = ids(&t).find(|id| t.node(*id).pair != NO_NODE).unwrap();
+        let paths = [pair, t.node(pair).pair].map(|id| t.display_path(id));
+        let mut p = Plan::new(8);
+        let old = [(paths[0].clone(), Left), (paths[1].clone(), Right)];
+        assert!(p.inherit(&t, &old).is_none());
+        // One old tick still says which name was wanted.
+        assert!(p.inherit(&t, &old[..1]).is_some());
+        assert_eq!(p.choice(pair), Choice::FromLeft);
     }
 
     #[test]

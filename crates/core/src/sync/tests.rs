@@ -117,8 +117,11 @@ impl World {
             verify: self.verify,
             after_crash: self.after_crash,
             progress,
+            hashes: &NoStore,
         };
         let result = run(&setup, &mut self.jobs, sink);
+        self.after_crash = result.as_ref().is_err_and(|stop| stop.recheck);
+        let result = result.map_err(|stop| stop.why);
         let seen = progress.snapshot();
         if result.is_ok() {
             let tally = Tally::of(&self.jobs);
@@ -525,6 +528,8 @@ fn a_missing_root_pauses() {
     assert_eq!(w.text(Right, "b"), "bbb");
 }
 
+// Windows does not let a folder with open files be renamed.
+#[cfg(unix)]
 #[test]
 fn an_error_after_the_root_is_gone_pauses() {
     let mut w = World::new(&[(Left, "a", "aaa")]);
@@ -616,8 +621,18 @@ fn recent_copies_are_checked_after_a_crash() {
         (Left, "edited", "was here"),
         (Left, "gone", "was here too"),
         (Left, "early", "long ago"),
+        (Left, "moved on", "first"),
+        (Left, "blocked", "x"),
+        (Left, "to", "renamed"),
+        (Right, "from", "renamed"),
+        (Left, "empty/", ""),
     ]);
-    w.tick(Left, &["bad", "good", "edited", "gone", "early"]);
+    w.tick(
+        Left,
+        &[
+            "bad", "good", "edited", "gone", "early", "moved on", "blocked", "to", "empty",
+        ],
+    );
     w.run().unwrap();
     let early = w.tree.find("early").unwrap();
     let job = w.jobs.iter_mut().find(|j| j.node == early).unwrap();
@@ -625,33 +640,266 @@ fn recent_copies_are_checked_after_a_crash() {
     w.write(Right, "bad", b"import\0\0\0", 1000);
     w.write(Right, "early", b"broken!!", 1000);
     w.write(Right, "edited", b"by the user", 7000);
+    w.write(Left, "moved on", b"second", 8000);
     fs::remove_file(w.at(Right, "gone")).unwrap();
+    fs::remove_file(w.at(Right, "blocked")).unwrap();
+    fs::create_dir(w.at(Right, "blocked")).unwrap();
+    // The disk lost the last changes of names.
+    fs::rename(w.at(Right, "to"), w.at(Right, "from")).unwrap();
+    fs::remove_dir(w.at(Right, "empty")).unwrap();
 
     w.after_crash = true;
     let mut probe = Probe::default();
     w.run_with(&mut probe, &Progress::default()).unwrap();
+    assert!(!w.after_crash);
     assert_eq!(w.text(Right, "bad"), "important");
+    assert_eq!(w.text(Right, "gone"), "was here too");
     assert_eq!(w.text(Right, "edited"), "by the user");
+    assert_eq!(*w.skipped("edited"), SkipReason::TargetChanged);
+    assert_eq!(*w.skipped("blocked"), SkipReason::TargetExists);
+    assert_eq!(*w.state("moved on"), JobState::Done);
+    assert_eq!(w.text(Right, "moved on"), "first");
+    assert_eq!(w.text(Right, "to"), "renamed");
+    assert!(w.at(Right, "empty").is_dir());
     assert_eq!(
         w.text(Right, "early"),
         "broken!!",
         "too long ago to be checked"
     );
-    assert!(!w.at(Right, "gone").exists());
     assert!(
         !w.at(Right, BACKUP_DIR).exists(),
         "a damaged copy is not worth keeping"
     );
-    let bad = w.tree.find("bad").unwrap();
-    assert!(probe.updates.iter().all(|(_, job)| job.node == bad));
+    let good = w.tree.find("good").unwrap();
+    assert!(probe.updates.iter().all(|(_, job)| job.node != good));
     // The same check with a broken session file.
     w.write(Right, "bad", b"import\0\0\0", 1000);
+    w.after_crash = true;
     let mut probe = Probe {
         broken: true,
         ..Probe::default()
     };
     let result = w.run_with(&mut probe, &Progress::default());
     assert!(matches!(result, Err(Pause::Store(_))));
+    assert!(w.after_crash);
+}
+
+#[test]
+fn the_check_after_a_crash_is_not_lost() {
+    let mut w = World::new(&[(Left, "a", "aaa"), (Right, "stay", "x")]);
+    w.tick(Left, &["a"]);
+    w.run().unwrap();
+    w.write(Right, "a", b"a\0\0", 1000);
+    w.after_crash = true;
+    // The disk is not back yet.
+    let (right, away) = (w.root(Right), w.dir.path().join("away"));
+    fs::rename(&right, &away).unwrap();
+    assert_eq!(w.run(), Err(Pause::RootGone(Right)));
+    assert!(w.after_crash);
+    fs::rename(&away, &right).unwrap();
+    // The user changes their mind during the check.
+    let progress = Progress::default();
+    progress.stop();
+    let result = w.run_with(&mut Probe::default(), &progress);
+    assert_eq!(result, Err(Pause::User));
+    assert!(w.after_crash);
+    assert_eq!(*w.state("a"), JobState::Done);
+    w.run().unwrap();
+    assert!(!w.after_crash);
+    assert_eq!(w.text(Right, "a"), "aaa");
+}
+
+// Windows does not let a folder with open files be renamed.
+#[cfg(unix)]
+#[test]
+fn a_disk_that_goes_away_calls_for_a_check() {
+    let mut w = World::new(&[(Left, "a", "aaa"), (Left, "b", "bbb"), (Right, "c", "c")]);
+    w.tick(Left, &["a", "b"]);
+    let (right, away) = (w.root(Right), w.dir.path().join("away"));
+    let mut probe = Probe {
+        on_write: Some(Box::new({
+            let (right, away) = (right.clone(), away.clone());
+            let mut files = 0;
+            move |_| {
+                files += 1;
+                if files == 2 {
+                    fs::rename(&right, &away)?;
+                    return Err(io::Error::other("no such device"));
+                }
+                Ok(())
+            }
+        })),
+        ..Probe::default()
+    };
+    let result = w.run_with(&mut probe, &Progress::default());
+    drop(probe);
+    assert_eq!(result, Err(Pause::RootGone(Right)));
+    assert!(w.after_crash, "the first copy may be damaged");
+    fs::write(away.join("a"), "").unwrap();
+    fs::remove_file(away.join("a")).unwrap();
+    fs::rename(&away, &right).unwrap();
+    w.run().unwrap();
+    assert_eq!(w.text(Right, "a"), "aaa");
+    assert_eq!(w.text(Right, "b"), "bbb");
+}
+
+#[test]
+fn an_empty_mount_point_is_noticed_after_the_first_file_too() {
+    let mut w = World::new(&[(Left, "a", "aaa"), (Left, "b", "bbb")]);
+    w.tick(Left, &["a"]);
+    w.run().unwrap();
+    w.tick(Left, &["b"]);
+    fs::remove_file(w.at(Right, "a")).unwrap();
+    assert_eq!(w.run(), Err(Pause::RootEmpty(Right)));
+    assert!(w.files(Right).is_empty());
+}
+
+#[test]
+fn a_repeat_does_not_touch_later_work() {
+    let mut w = World::new(&[(Left, "a", "important"), (Right, "stay", "x")]);
+    w.tick(Left, &["a"]);
+    // The run was cut off after it had decided to repeat the copy.
+    w.jobs[0].redo = true;
+    w.write(Right, "a", b"by the user", 7000);
+    w.run().unwrap();
+    assert_eq!(*w.skipped("a"), SkipReason::TargetExists);
+    assert_eq!(w.text(Right, "a"), "by the user");
+}
+
+#[test]
+fn a_damaged_file_with_the_right_date_is_replaced() {
+    for backup in [true, false] {
+        let mut w = World::new(&[(Left, "a", "new one"), (Right, "a", "old")]);
+        w.backup = backup;
+        w.tick(Left, &["a"]);
+        w.write(Right, "a", b"n\0\0\0\0\0\0", 1000);
+        w.run().unwrap();
+        if backup {
+            assert_eq!(w.text(Right, "a"), "new one");
+            let kept = fs::read(w.at(Right, ".dir_sync_old/run/a")).unwrap();
+            assert_eq!(kept, b"n\0\0\0\0\0\0");
+        } else {
+            // Nothing is thrown away without a copy.
+            assert_eq!(*w.skipped("a"), SkipReason::TargetChanged);
+        }
+    }
+}
+
+#[test]
+fn a_file_that_appears_during_the_copy_is_kept() {
+    let mut w = World::new(&[
+        (Left, "new", "from the left"),
+        (Left, "both", "left version"),
+        (Right, "both", "old"),
+    ]);
+    w.tick(Left, &["new", "both"]);
+    let paths = ["new", "both"].map(|name| w.at(Right, name));
+    let mut probe = Probe {
+        on_write: Some(Box::new(|_| {
+            paths.iter().try_for_each(|p| fs::write(p, "mine"))
+        })),
+        ..Probe::default()
+    };
+    w.run_with(&mut probe, &Progress::default()).unwrap();
+    drop(probe);
+    // The second file was already there when its own copy began.
+    assert_eq!(*w.skipped("both"), SkipReason::TargetChanged);
+    assert_eq!(*w.skipped("new"), SkipReason::TargetExists);
+    assert_eq!(w.text(Right, "new"), "mine");
+    assert_eq!(w.text(Right, "both"), "mine");
+    assert!(!w.has_parts());
+}
+
+#[test]
+fn a_complete_part_is_used_when_everything_else_is_gone() {
+    let mut w = World::new(&[
+        (Left, "a", "new text"),
+        (Right, "a", "old"),
+        (Left, "stay", "x"),
+    ]);
+    w.tick(Left, &["a"]);
+    fs::create_dir_all(w.at(Right, ".dir_sync_old/run")).unwrap();
+    fs::rename(w.at(Right, "a"), w.at(Right, ".dir_sync_old/run/a")).unwrap();
+    let part = w.part(Right, "a");
+    let name = part.file_name().unwrap().to_str().unwrap().to_owned();
+    w.write(Right, &name, b"new text", 1000);
+    fs::remove_file(w.at(Left, "a")).unwrap();
+    w.run().unwrap();
+    assert_eq!(*w.state("a"), JobState::Done);
+    assert_eq!(w.text(Right, "a"), "new text");
+    assert!(!w.has_parts());
+}
+
+#[test]
+fn a_rename_needs_the_file_it_copies_the_name_from() {
+    let mut w = World::new(&[
+        (Left, "gone-new", "one"),
+        (Right, "gone-old", "one"),
+        (Left, "edited-new", "three"),
+        (Right, "edited-old", "three"),
+    ]);
+    w.tick(Left, &["gone-new", "edited-new"]);
+    fs::remove_file(w.at(Left, "gone-new")).unwrap();
+    w.write(Left, "edited-new", b"another", 5000);
+    w.run().unwrap();
+    assert_eq!(*w.skipped("gone-new"), SkipReason::SourceGone);
+    assert_eq!(*w.skipped("edited-new"), SkipReason::SourceChanged);
+    assert_eq!(w.text(Right, "gone-old"), "one");
+    assert_eq!(w.text(Right, "edited-old"), "three");
+}
+
+#[test]
+fn read_only_files_are_replaced() {
+    let mut w = World::new(&[(Left, "a", "new text"), (Right, "a", "old")]);
+    w.tick(Left, &["a"]);
+    for side in Side::BOTH {
+        let mut mode = fs::metadata(w.at(side, "a")).unwrap().permissions();
+        mode.set_readonly(true);
+        fs::set_permissions(w.at(side, "a"), mode).unwrap();
+    }
+    w.run().unwrap();
+    assert_eq!(*w.state("a"), JobState::Done);
+    assert_eq!(w.text(Right, "a"), "new text");
+    assert_eq!(w.text(Right, ".dir_sync_old/run/a"), "old");
+    let copied = fs::metadata(w.at(Right, "a")).unwrap();
+    assert!(copied.permissions().readonly());
+}
+
+#[test]
+fn hashes_of_changed_files_are_forgotten() {
+    struct Forgotten(std::sync::Mutex<Vec<PathBuf>>);
+    impl HashStore for Forgotten {
+        fn get(&self, _: &Path, _: Meta) -> Option<Hash> {
+            None
+        }
+        fn put(&self, _: &Path, _: Meta, _: Hash) {}
+        fn forget(&self, path: &Path) {
+            self.0.lock().unwrap().push(path.to_owned());
+        }
+        fn flush(&self) {}
+    }
+    let mut w = World::new(&[
+        (Left, "a", "new"),
+        (Left, "to", "same text"),
+        (Right, "from", "same text"),
+    ]);
+    w.tick(Left, &["a", "to"]);
+    let (left, right) = (w.root(Left), w.root(Right));
+    let hashes = Forgotten(Vec::new().into());
+    let setup = Setup {
+        tree: &w.tree,
+        left: &left,
+        right: &right,
+        session: "t",
+        backup: None,
+        verify: false,
+        after_crash: false,
+        progress: &Progress::default(),
+        hashes: &hashes,
+    };
+    run(&setup, &mut w.jobs, &mut Probe::default()).unwrap();
+    let seen = hashes.0.into_inner().unwrap();
+    assert_eq!(seen, [w.at(Right, "a"), w.at(Right, "to")]);
 }
 
 #[test]
@@ -672,6 +920,7 @@ fn leftover_parts_are_removed_on_request() {
         verify: false,
         after_crash: false,
         progress: &Progress::default(),
+        hashes: &NoStore,
     };
     remove_parts(&setup, &w.jobs);
     assert!(!w.has_parts());
@@ -716,6 +965,24 @@ fn permissions_are_kept_and_respected() {
     if *w.state("locked/new") != JobState::Done {
         // Root may write anywhere, so there is nothing to check for it.
         assert_eq!(*w.skipped("locked/new"), SkipReason::NoPermission);
+    }
+}
+
+#[test]
+fn a_folder_that_differs_only_in_case() {
+    let mut w = World::new(&[
+        (Left, "Trip/a.jpg", "picture"),
+        (Right, "trip/a.jpg", "picture"),
+    ]);
+    w.tick(Left, &["Trip/a.jpg"]);
+    w.run().unwrap();
+    // On most Macs and Windows disks both names lead to one folder, and a
+    // rename would only claim to have done something.
+    if w.at(Right, "TRIP").exists() {
+        assert_eq!(*w.skipped("Trip/a.jpg"), SkipReason::TargetExists);
+        assert_eq!(w.text(Right, "trip/a.jpg"), "picture");
+    } else {
+        assert_eq!(w.text(Right, "Trip/a.jpg"), "picture");
     }
 }
 

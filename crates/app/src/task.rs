@@ -6,11 +6,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use dir_sync_core::hash::HashStore;
 use dir_sync_core::jobs::Job;
 use dir_sync_core::model::Tree;
 use dir_sync_core::progress::{Progress, Snapshot};
 use dir_sync_core::store::{Info, Library, Session, StoreError};
-use dir_sync_core::sync::{self, Pause, Setup, Sink};
+use dir_sync_core::sync::{self, Pause, Setup, Sink, Stop};
 
 /// Deeply nested folders need more than the usual two megabytes.
 const STACK: usize = 64 * 1024 * 1024;
@@ -73,7 +74,7 @@ impl Sink for Reporter {
 }
 
 pub struct CopyTask {
-    task: Task<Result<(), Pause>>,
+    task: Task<Result<(), Stop>>,
     updates: Receiver<(usize, Job)>,
     pub rate: Rate,
     pub stopping: bool,
@@ -88,6 +89,7 @@ impl CopyTask {
         library: &Library,
         info: &Info,
         tree: Arc<Tree>,
+        hashes: Arc<dyn HashStore + Send + Sync>,
         mut jobs: Vec<Job>,
         after_crash: bool,
         run_name: String,
@@ -98,7 +100,10 @@ impl CopyTask {
         let task = Task::spawn(move |progress| {
             let mut reporter = Reporter { session, updates };
             let saved = reporter.session.save_jobs(&jobs);
-            saved.map_err(|e| Pause::Store(e.0))?;
+            saved.map_err(|e| Stop {
+                why: Pause::Store(e.0),
+                recheck: after_crash,
+            })?;
             let setup = Setup {
                 tree: &tree,
                 left: info.left.as_ref(),
@@ -108,6 +113,7 @@ impl CopyTask {
                 verify: info.verify,
                 after_crash,
                 progress,
+                hashes: hashes.as_ref(),
             };
             sync::run(&setup, &mut jobs, &mut reporter)
         });
@@ -141,7 +147,7 @@ impl CopyTask {
         self.updates.try_iter().collect()
     }
 
-    pub fn result(&mut self) -> Option<Result<(), Pause>> {
+    pub fn result(&mut self) -> Option<Result<(), Stop>> {
         if self.task.is_over() {
             self.task.take()
         } else {
@@ -149,7 +155,7 @@ impl CopyTask {
         }
     }
 
-    pub fn finish_now(&mut self) -> Option<Result<(), Pause>> {
+    pub fn finish_now(&mut self) -> Option<Result<(), Stop>> {
         self.stop();
         self.task.take()
     }

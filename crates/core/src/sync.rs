@@ -7,10 +7,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
 
-use crate::fsutil::volume_id;
+use crate::fsutil::{flush_disk, make_dirs, volume_id};
 use crate::glob::{BACKUP_DIR, part_name};
-use crate::hash::{self, BLOCK, Hash, read_full, same_start};
+use crate::hash::{self, BLOCK, Hash, HashStore, read_full, same_start};
 use crate::jobs::{Job, JobKind, JobState, SkipReason, Tally};
 use crate::model::{Meta, NO_NODE, NodeId, Side, Tree};
 use crate::progress::Progress;
@@ -19,7 +20,10 @@ use crate::store::{StoreError, now};
 
 /// Large files are flushed to the disk, and their progress saved, this often.
 const FLUSH_EVERY: u64 = 64 * 1024 * 1024;
+/// Small files are flushed together this often.
+const FLUSH_PAUSE: Duration = Duration::from_secs(30);
 /// After a crash, jobs finished in this many last seconds are checked again.
+/// Older ones were flushed for certain.
 const RECHECK_SECONDS: i64 = 60;
 
 pub struct Setup<'a> {
@@ -34,6 +38,8 @@ pub struct Setup<'a> {
     /// The last run ended without a proper stop.
     pub after_crash: bool,
     pub progress: &'a Progress,
+    /// Has to forget the hashes of files that get new content.
+    pub hashes: &'a dyn HashStore,
 }
 
 /// Why the run stopped before the end.
@@ -45,8 +51,18 @@ pub enum Pause {
     /// The root folder has none of the compared entries.
     RootEmpty(Side),
     DiskFull(Side),
+    /// The disk took the data but could not keep it.
+    WriteFailed(Side, String),
     /// The session file could not be written.
     Store(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stop {
+    pub why: Pause,
+    /// The latest copies may be damaged, as after a crash. The next run has to
+    /// start with `after_crash`.
+    pub recheck: bool,
 }
 
 /// Receives every change of a job.
@@ -73,12 +89,25 @@ impl From<StoreError> for Fail {
 type Step<T = ()> = Result<T, Fail>;
 
 /// Runs all pending jobs. `Ok` means that none are left.
-pub fn run(setup: &Setup, jobs: &mut [Job], sink: &mut dyn Sink) -> Result<(), Pause> {
+pub fn run(setup: &Setup, jobs: &mut [Job], sink: &mut dyn Sink) -> Result<(), Stop> {
     let mut runner = Runner {
         volumes: [0; 2],
         setup,
         sink,
+        recheck: setup.after_crash,
+        unflushed: [false; 2],
+        flushed_at: Instant::now(),
     };
+    let result = run_all(&mut runner, jobs);
+    let flushed = runner.flush();
+    result.and(flushed).map_err(|why| Stop {
+        why,
+        recheck: runner.recheck || runner.unflushed != [false; 2],
+    })
+}
+
+fn run_all(runner: &mut Runner, jobs: &mut [Job]) -> Result<(), Pause> {
+    let setup = runner.setup;
     let tally = Tally::of(jobs);
     let progress = setup.progress;
     progress
@@ -87,9 +116,10 @@ pub fn run(setup: &Setup, jobs: &mut [Job], sink: &mut dyn Sink) -> Result<(), P
     progress.bytes_done.store(tally.bytes_done, Relaxed);
     progress.set_totals(tally.total, tally.bytes_total);
 
-    runner.check_roots()?;
-    if setup.after_crash {
+    runner.check_roots(jobs)?;
+    if runner.recheck {
         runner.recheck(jobs)?;
+        runner.recheck = false;
     }
     for (index, job) in jobs.iter_mut().enumerate() {
         if !job.is_pending() {
@@ -97,6 +127,10 @@ pub fn run(setup: &Setup, jobs: &mut [Job], sink: &mut dyn Sink) -> Result<(), P
         }
         if progress.stopped() {
             return Err(Pause::User);
+        }
+        if job.size >= FLUSH_EVERY {
+            // It will take long, so the small files before it should not wait.
+            runner.flush()?;
         }
         progress.set_current(setup.tree.display_path(job.node));
         let before = progress.bytes_done.load(Relaxed) - job.written;
@@ -115,6 +149,7 @@ pub fn run(setup: &Setup, jobs: &mut [Job], sink: &mut dyn Sink) -> Result<(), P
         };
         job.finished_at = now();
         let done = if job.state == JobState::Done {
+            runner.unflushed[job.source.other().index()] = true;
             job.size
         } else {
             0
@@ -125,6 +160,9 @@ pub fn run(setup: &Setup, jobs: &mut [Job], sink: &mut dyn Sink) -> Result<(), P
             .sink
             .update(index, job)
             .map_err(|e| Pause::Store(e.0))?;
+        if runner.flushed_at.elapsed() > FLUSH_PAUSE {
+            runner.flush()?;
+        }
     }
     Ok(())
 }
@@ -133,6 +171,11 @@ struct Runner<'a, 'b> {
     setup: &'a Setup<'a>,
     sink: &'b mut dyn Sink,
     volumes: [u64; 2],
+    /// The latest copies of the last run still have to be checked.
+    recheck: bool,
+    /// Sides with new files that may not be on the disk yet.
+    unflushed: [bool; 2],
+    flushed_at: Instant,
 }
 
 struct Places {
@@ -193,7 +236,25 @@ struct Filled {
 }
 
 impl Runner<'_, '_> {
-    fn check_roots(&mut self) -> Result<(), Pause> {
+    /// Waits until finished files are on the disk. Until then a write error
+    /// can still turn up, and a power cut can still damage them.
+    fn flush(&mut self) -> Result<(), Pause> {
+        for side in Side::BOTH {
+            if !self.unflushed[side.index()] {
+                continue;
+            }
+            let result = flush_disk(root(self.setup, side));
+            if let Some(side) = self.lost_root() {
+                return Err(Pause::RootGone(side));
+            }
+            result.map_err(|e| Pause::WriteFailed(side, e.to_string()))?;
+            self.unflushed[side.index()] = false;
+        }
+        self.flushed_at = Instant::now();
+        Ok(())
+    }
+
+    fn check_roots(&mut self, jobs: &[Job]) -> Result<(), Pause> {
         for side in Side::BOTH {
             let root = root(self.setup, side);
             let volume = volume_id(root).ok().filter(|_| root.is_dir());
@@ -205,9 +266,12 @@ impl Runner<'_, '_> {
                 let ids = 0..tree.len() as NodeId;
                 ids.filter(|id| tree.node(*id).parent == NO_NODE)
             };
+            let copied = |j: &Job| j.state == JobState::Done && j.source.other() == side;
             let known = top().any(|id| tree.node(id).meta(side).is_some());
+            let known = known || jobs.iter().any(copied);
             let here = |id| tree.abs_path(id, side, root).symlink_metadata().is_ok();
-            if known && !top().any(here) {
+            let kept = root.join(BACKUP_DIR).exists();
+            if known && !kept && !top().any(here) {
                 return Err(Pause::RootEmpty(side));
             }
         }
@@ -241,29 +305,29 @@ impl Runner<'_, '_> {
         }
     }
 
-    /// Looks again at files that were finished just before a crash.
+    /// Looks again at jobs that were finished just before a crash.
     fn recheck(&mut self, jobs: &mut [Job]) -> Result<(), Pause> {
         let last = jobs.iter().map(|j| j.finished_at).max().unwrap_or(0);
         for (index, job) in jobs.iter_mut().enumerate() {
-            let copied = matches!(job.kind, JobKind::Copy | JobKind::Replace);
             let recent = job.finished_at >= last - RECHECK_SECONDS;
-            if !(copied && recent && job.state == JobState::Done) {
+            if !(recent && job.state == JobState::Done) {
                 continue;
             }
-            let p = self.places(job);
-            let (Ok(Some(from)), Ok(Some(to))) = (file_meta(&p.source), file_meta(&p.target))
-            else {
-                continue;
-            };
-            // Another date means that someone has worked with the copy since.
-            if !to.same_time(&from) || self.same_file(&p, from, to) {
+            let progress = self.setup.progress;
+            progress.set_current(self.setup.tree.display_path(job.node));
+            let state = self.recheck_job(job);
+            if progress.stopped() {
+                return Err(Pause::User);
+            }
+            if state == JobState::Done {
                 continue;
             }
-            job.state = JobState::Pending;
+            if state == JobState::Pending {
+                progress.files_done.fetch_sub(1, Relaxed);
+            }
+            job.state = state;
             job.redo = true;
             job.written = 0;
-            let progress = self.setup.progress;
-            progress.files_done.fetch_sub(1, Relaxed);
             progress.bytes_done.fetch_sub(job.size, Relaxed);
             self.sink
                 .update(index, job)
@@ -272,10 +336,33 @@ impl Runner<'_, '_> {
         Ok(())
     }
 
-    /// Whether the target already has the content of the source.
-    fn same_file(&self, p: &Places, from: Meta, to: Meta) -> bool {
-        let equal = || same_start(&p.source, &p.target, from.size, true, &Progress::default());
-        to.matches(&from) && equal().unwrap_or(false)
+    fn recheck_job(&self, job: &Job) -> JobState {
+        // Doing these twice does no harm.
+        if matches!(job.kind, JobKind::Rename | JobKind::MakeDir) {
+            return JobState::Pending;
+        }
+        let p = self.places(job);
+        let node = self.setup.tree.node(job.node);
+        let from = file_meta(&p.source).ok().flatten();
+        let Some(from) = from.filter(|m| node.meta(job.source).is_some_and(|e| m.matches(&e)))
+        else {
+            return JobState::Done; // There is nothing left to compare with.
+        };
+        match file_meta(&p.target) {
+            Err(_) => JobState::Done,
+            Ok(None) => JobState::Pending,
+            Ok(Some(to)) if to.size == from.size && self.same_content(&p, from.size) => {
+                JobState::Done
+            }
+            Ok(Some(to)) if to.same_time(&from) => JobState::Pending,
+            // Another date means that someone has worked with the copy since.
+            Ok(Some(_)) => JobState::Skipped(SkipReason::TargetChanged),
+        }
+    }
+
+    fn same_content(&self, p: &Places, size: u64) -> bool {
+        let go_on = |_| !self.setup.progress.stopped();
+        same_start(&p.source, &p.target, size, true, &go_on).unwrap_or(false)
     }
 
     fn job(&mut self, index: usize, job: &mut Job) -> Step {
@@ -283,16 +370,21 @@ impl Runner<'_, '_> {
             return Err(Fail::Pause(Pause::RootGone(side)));
         }
         match job.kind {
-            JobKind::Copy | JobKind::Replace => self.copy(index, job),
+            JobKind::Copy | JobKind::Replace => {
+                let result = self.copy(index, job);
+                if let Err(Fail::Skip(_)) = &result {
+                    let _ = fs::remove_file(part_path(self.setup, job));
+                }
+                result
+            }
             JobKind::Rename => self.rename(job),
             JobKind::MakeDir => self.make_dir(job),
         }
     }
 
-    /// Creates missing folders, but never the root itself.
     fn make_parents(&self, target: &Path, side: Side) -> Step {
         let parent = target.parent().unwrap_or(target);
-        fs::create_dir_all(parent).map_err(|e| self.fail(e, side))
+        make_dirs(root(self.setup, side), parent).map_err(|e| self.fail(e, side))
     }
 
     fn make_dir(&self, job: &Job) -> Step {
@@ -321,47 +413,79 @@ impl Runner<'_, '_> {
         if before.is_none() && unchanged(check(&p.target)?) {
             return Ok(()); // Renamed just before a crash.
         }
+        self.check_source(job, &p)?;
         require(unchanged(before), SkipReason::TargetChanged)?;
         // On some disks `a.txt` and `A.txt` are one file, and that is fine here.
-        let itself = || same_file::is_same_file(&old, &p.target).unwrap_or(false);
+        // If only a folder differs in case, renaming the file changes nothing.
+        let itself = || {
+            old.file_name() != p.target.file_name()
+                && same_file::is_same_file(&old, &p.target).unwrap_or(false)
+        };
         require(!taken || itself(), SkipReason::TargetExists)?;
         self.make_parents(&p.target, to)?;
-        fs::rename(&old, &p.target).map_err(|e| self.fail(e, to))
+        fs::rename(&old, &p.target).map_err(|e| self.fail(e, to))?;
+        self.setup.hashes.forget(&p.target);
+        Ok(())
     }
 
-    fn copy(&mut self, index: usize, job: &mut Job) -> Step {
-        let (from, to) = (job.source, job.source.other());
-        let p = self.places(job);
+    /// The source has to be the file that was compared.
+    fn check_source(&self, job: &Job, p: &Places) -> Step<Meta> {
+        let from = job.source;
         let node = self.setup.tree.node(job.node);
         let expected = node.meta(from).unwrap_or(Meta { size: 0, mtime: 0 });
-
         let source = file_meta(&p.source).map_err(|e| self.fail(e, from))?;
         let source = source.ok_or(Fail::Skip(SkipReason::SourceGone))?;
         require(source.matches(&expected), SkipReason::SourceChanged)?;
+        Ok(source)
+    }
+
+    fn copy(&mut self, index: usize, job: &mut Job) -> Step {
+        let to = job.source.other();
+        let p = self.places(job);
+        let node = self.setup.tree.node(job.node);
 
         let taken = stat(&p.target).map_err(|e| self.fail(e, to))?.is_some();
         let target = file_meta(&p.target).map_err(|e| self.fail(e, to))?;
-        if target.is_some_and(|t| self.same_file(&p, source, t)) {
+        let source = match self.check_source(job, &p) {
+            // A crash hit between setting the old file aside and naming the new
+            // one. The new one is complete, and without it there would be none.
+            Err(Fail::Skip(_)) if !taken && node.meta(to).is_some() && self.is_ready(job, &p) => {
+                return fs::rename(&p.part, &p.target).map_err(|e| self.fail(e, to));
+            }
+            source => source?,
+        };
+        let looks_same = target.is_some_and(|t| t.matches(&source));
+        if looks_same && self.same_content(&p, source.size) {
             let _ = fs::remove_file(&p.part);
             return Ok(()); // Finished just before a crash.
         }
+        if self.setup.progress.stopped() {
+            return Err(Fail::Pause(Pause::User));
+        }
+        // Our own damaged copy still has the date of the source. If someone has
+        // changed it since, it is theirs.
+        job.redo &= !taken || target.is_some_and(|t| t.same_time(&source));
+        let ours = looks_same && (self.setup.after_crash || self.setup.backup.is_some());
         match node.meta(to) {
-            _ if job.redo => {}
+            _ if job.redo || ours => {}
             None => require(!taken, SkipReason::TargetExists)?,
-            // The old file was set aside just before a crash; its successor is ready.
-            Some(_) if !taken && p.part.is_file() => {}
-            Some(old) => {
-                let same = target.is_some_and(|t| t.matches(&old));
-                require(same, SkipReason::TargetChanged)?;
+            Some(expected) => {
+                // The old file may have been set aside just before a crash.
+                let aside = !taken && p.part.exists();
+                let same = target.is_some_and(|t| t.matches(&expected));
+                require(same || aside, SkipReason::TargetChanged)?;
             }
         }
 
         self.make_parents(&p.target, to)?;
-        let result = self.fill_and_publish(index, job, &p, expected, taken);
-        if let Err(Fail::Skip(_)) = &result {
-            let _ = fs::remove_file(&p.part);
-        }
-        result
+        self.fill_and_publish(index, job, &p, source, target)
+    }
+
+    /// The date is set last, so a temporary file that has it is complete.
+    fn is_ready(&self, job: &Job, p: &Places) -> bool {
+        let part = file_meta(&p.part).ok().flatten();
+        let expected = self.setup.tree.node(job.node).meta(job.source);
+        part.zip(expected).is_some_and(|(p, e)| p.matches(&e))
     }
 
     fn fill_and_publish(
@@ -370,7 +494,7 @@ impl Runner<'_, '_> {
         job: &mut Job,
         p: &Places,
         expected: Meta,
-        replace: bool,
+        target: Option<Meta>,
     ) -> Step {
         let (from, to) = (job.source, job.source.other());
         let mut filled = self.fill(index, job, p)?;
@@ -386,7 +510,14 @@ impl Runner<'_, '_> {
         let after = file_meta(&p.source).map_err(|e| self.fail(e, from))?;
         let steady = after.is_some_and(|m| m.matches(&expected)) && job.written == expected.size;
         require(steady, SkipReason::SourceChanged)?;
-        self.publish(job, p, replace).map_err(|e| self.fail(e, to))
+        // Copying takes time, and someone may have used it.
+        let now = file_meta(&p.target).map_err(|e| self.fail(e, to))?;
+        let taken = stat(&p.target).map_err(|e| self.fail(e, to))?.is_some();
+        require(taken == target.is_some(), SkipReason::TargetExists)?;
+        require(now == target, SkipReason::TargetChanged)?;
+        self.publish(job, p, taken).map_err(|e| self.fail(e, to))?;
+        self.setup.hashes.forget(&p.target);
+        Ok(())
     }
 
     /// Copies the data into the temporary file, after what is already there.
@@ -464,21 +595,33 @@ impl Runner<'_, '_> {
     fn publish(&self, job: &Job, p: &Places, replace: bool) -> io::Result<()> {
         let source = fs::metadata(&p.source)?;
         // Some disks keep neither exact dates nor permissions. The copy is still good.
-        // The date goes first, because a read-only file cannot be opened for writing.
         if let Ok(time) = source.modified() {
             let part = OpenOptions::new().write(true).open(&p.part);
             let _ = part.and_then(|f| f.set_modified(time));
         }
-        let _ = fs::set_permissions(&p.part, source.permissions());
-        let Some(run) = self.setup.backup.filter(|_| replace && !job.redo) else {
-            return fs::rename(&p.part, &p.target);
-        };
+        match self.setup.backup.filter(|_| replace && !job.redo) {
+            Some(run) => self.swap(job, p, run)?,
+            None => fs::rename(&p.part, &p.target)?,
+        }
+        // Not earlier: a read-only temporary file could not be continued after a crash.
+        let _ = fs::set_permissions(&p.target, source.permissions());
+        Ok(())
+    }
+
+    /// Puts the new file in place and keeps the old one among the replaced files.
+    fn swap(&self, job: &Job, p: &Places, run: &str) -> io::Result<()> {
         let side = job.source.other();
-        let old = root(self.setup, side)
-            .join(BACKUP_DIR)
-            .join(run)
-            .join(self.setup.tree.rel_path(job.node, side));
-        fs::create_dir_all(old.parent().unwrap_or(&old))?;
+        let root = root(self.setup, side);
+        let rel = self.setup.tree.rel_path(job.node, side);
+        let old = root.join(BACKUP_DIR).join(run).join(rel);
+        make_dirs(root, old.parent().unwrap_or(&old))?;
+        // With a second name for the old file there is no moment without any file.
+        if fs::hard_link(&p.target, &old).is_ok() {
+            if fs::rename(&p.part, &p.target).is_ok() {
+                return Ok(());
+            }
+            fs::remove_file(&old)?;
+        }
         fs::rename(&p.target, &old)?;
         fs::rename(&p.part, &p.target).inspect_err(|_| {
             let _ = fs::rename(&old, &p.target);

@@ -21,9 +21,11 @@ struct Seen {
 
 impl Seen {
     fn look(roots: [&Path; 2]) -> Self {
+        let present = roots.map(Path::is_dir);
         Self {
-            present: roots.map(Path::is_dir),
-            free: roots.map(free_space),
+            present,
+            // Windows answers for a missing folder too, with the space of its disk.
+            free: [0, 1].map(|i| present[i].then(|| free_space(roots[i])).flatten()),
         }
     }
 }

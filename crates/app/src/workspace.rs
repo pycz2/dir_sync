@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use dir_sync_core::compare::{CompareError, Request, compare};
 use dir_sync_core::glob::Excludes;
-use dir_sync_core::hash::HashStore;
+use dir_sync_core::hash::{HashStore, NoStore};
 use dir_sync_core::jobs::{self, Job, JobState, Tally};
 use dir_sync_core::model::{Class, Kind, NodeId, Side, Status, Tree};
 use dir_sync_core::plan::{Action, Label, Plan, Totals};
@@ -93,31 +93,30 @@ impl Workspace {
             progress,
         })
         .map_err(Unfinished::Compare)?;
-        session.save_tree(&tree)?;
         let mut plan = Plan::new(tree.len());
         let old = std::mem::take(&mut session.info.inherit);
-        if let Some(action) = plan.inherit(&tree, &old).cloned() {
-            session.save_action(&mut plan, &action)?;
-        }
-        session.info.state = State::Choosing;
-        session.touch()?;
+        let action = plan.inherit(&tree, &old).cloned();
+        session.save_comparison(&tree, &mut plan, action.as_ref())?;
         Ok(Self::new(session, tree, plan, Vec::new()))
     }
 
     /// Opens a session whose comparison is finished.
-    pub fn open(mut session: Session, tree: Tree) -> Stored<Self> {
+    pub fn open(session: Session, tree: Tree) -> Stored<Self> {
         let mut plan = session.load_plan(&tree)?;
         let jobs = session.load_jobs()?;
         for job in jobs.iter().filter(|j| j.state == JobState::Done) {
             plan.set_done(&tree, job.node, true);
         }
+        // The state stays as it is until the latest copies are checked.
         let after_crash = session.info.state == State::Running;
-        if after_crash {
-            session.info.state = State::Paused;
-        }
+        let started = session.info.state != State::Choosing;
         let view = session.load_view()?;
         let mut work = Self::new(session, tree, plan, jobs);
         work.after_crash = after_crash;
+        if started {
+            // The plan may have changed since the jobs were saved.
+            work.prepare_jobs();
+        }
         // An unreadable view is not worth an error message.
         let saved = view.and_then(|raw| postcard::from_bytes::<SavedView>(&raw).ok());
         if let Some(saved) = saved {
@@ -415,6 +414,7 @@ impl Workspace {
             verify: false,
             after_crash: false,
             progress: &progress,
+            hashes: &NoStore,
         };
         remove_parts(&setup, jobs);
     }

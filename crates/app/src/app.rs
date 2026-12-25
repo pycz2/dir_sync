@@ -13,7 +13,7 @@ use dir_sync_core::jobs::Tally;
 use dir_sync_core::model::Side;
 use dir_sync_core::progress::Snapshot;
 use dir_sync_core::store::{Library, Listed, NewSession, Session, State, StoreError};
-use dir_sync_core::sync::Pause;
+use dir_sync_core::sync::{Pause, Stop};
 use eframe::egui::{self, CentralPanel, Frame, Margin, Panel, Ui};
 
 use crate::disks;
@@ -70,7 +70,7 @@ enum Working {
     Nothing,
     Compare(Task<Result<Workspace, Unfinished>>),
     Open(Task<Result<Opened, StoreError>>),
-    Copy(CopyTask),
+    Copy(Box<CopyTask>),
 }
 
 enum Opened {
@@ -271,7 +271,7 @@ impl App {
             (Screen::Review, Some(work)) => review::show(ui, lang, work, &mut self.list),
             (Screen::Copy, Some(work)) => {
                 let running = match &self.working {
-                    Working::Copy(task) => Some(task),
+                    Working::Copy(task) => Some(&**task),
                     _ => None,
                 };
                 copy::show(ui, lang, work, running, self.pause.as_ref(), &mut self.list)
@@ -386,18 +386,20 @@ impl App {
         self.work = Some(work);
     }
 
-    fn copied(&mut self, result: Result<(), Pause>) {
+    fn copied(&mut self, result: Result<(), Stop>) {
         self.working = Working::Nothing;
-        let state = if result.is_ok() {
-            State::Finished
-        } else {
-            State::Paused
+        let recheck = result.as_ref().is_err_and(|stop| stop.recheck);
+        let state = match result {
+            Ok(()) => State::Finished,
+            // The same as after a crash, also if the program closes now.
+            Err(_) if recheck => State::Running,
+            Err(_) => State::Paused,
         };
-        self.pause = result.err();
-        let saved = self
-            .work
-            .as_mut()
-            .map_or(Ok(()), |work| work.set_state(state));
+        self.pause = result.err().map(|stop| stop.why);
+        let saved = self.work.as_mut().map_or(Ok(()), |work| {
+            work.after_crash = recheck;
+            work.set_state(state)
+        });
         self.report(saved);
     }
 
@@ -598,22 +600,25 @@ impl App {
 
     fn start_copy(&mut self) {
         let Some(work) = &mut self.work else { return };
-        let after_crash = std::mem::take(&mut work.after_crash);
         let started = work.set_state(State::Running).and_then(|()| {
             CopyTask::start(
                 &self.library,
                 &work.session.info,
                 work.tree.clone(),
+                self.hashes.clone(),
                 work.jobs.clone(),
-                after_crash,
+                work.after_crash,
                 run_name(),
             )
         });
         self.pause = None;
         self.list.follow = true;
         self.screen = Screen::Copy;
+        if started.is_ok() {
+            work.after_crash = false;
+        }
         if let Some(task) = self.report(started) {
-            self.working = Working::Copy(task);
+            self.working = Working::Copy(Box::new(task));
         }
     }
 

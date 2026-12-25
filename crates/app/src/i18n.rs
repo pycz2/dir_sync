@@ -143,7 +143,7 @@ texts! {
     RetrySkipped: "Повторить пропущенные", "Try skipped files again";
     ChangePlan: "Изменить план", "Change the plan";
     OnlySkipped: "Только пропущенные", "Only skipped";
-    CrashNote: "В прошлый раз программа закрылась посреди работы. Последние копии будут проверены.", "Last time the program closed in the middle of the work. The latest copies will be checked.";
+    CrashNote: "Копирование оборвалось. Когда продолжите, программа проверит последние копии.", "The copying was cut off. The latest copies will be checked when you continue.";
     Waiting: "ждёт", "waiting";
     Language: "Язык", "Language";
     SystemLanguage: "Как в системе", "Same as the system";
@@ -308,6 +308,16 @@ impl Lang {
                     side(*s)
                 ),
             ),
+            Pause::WriteFailed(s, message) => self.pick(
+                format!(
+                    "Диск с {} папкой не смог сохранить данные: {message}. Когда продолжите, программа проверит последние копии.",
+                    side(*s)
+                ),
+                format!(
+                    "The disk of the {} folder could not keep the data: {message}. The latest copies will be checked when you continue.",
+                    side(*s)
+                ),
+            ),
             Pause::Store(message) => self.pick(
                 format!("Не удалось записать ход работы: {message}"),
                 format!("Could not save the progress: {message}"),
@@ -438,6 +448,7 @@ mod tests {
                 Pause::RootGone(Side::Right),
                 Pause::RootEmpty(Side::Left),
                 Pause::DiskFull(Side::Left),
+                Pause::WriteFailed(Side::Right, "broken".into()),
                 Pause::Store("locked".into()),
             ] {
                 add(lang.pause(&p));

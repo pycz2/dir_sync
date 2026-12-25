@@ -82,6 +82,16 @@ impl HashStore for HashCache {
         inner.get(path.to_str()?, meta).ok().flatten()
     }
 
+    fn forget(&self, path: &Path) {
+        let Some(path) = path.to_str() else { return };
+        let mut inner = self.inner.lock().unwrap();
+        inner.pending.retain(|(p, _, _)| p != path);
+        let _ = inner
+            .db
+            .prepare_cached("DELETE FROM hashes WHERE path = ?")
+            .and_then(|mut delete| delete.execute([path]));
+    }
+
     fn put(&self, path: &Path, meta: Meta, hash: Hash) {
         let Some(path) = path.to_str() else { return };
         let mut inner = self.inner.lock().unwrap();
@@ -115,6 +125,13 @@ mod tests {
         assert_eq!(cache.get(path, Meta { size: 6, ..meta }), None);
         assert_eq!(cache.get(path, Meta { mtime: 0, ..meta }), None);
         assert_eq!(cache.get(Path::new("/other"), meta), None);
+        cache.forget(path);
+        assert_eq!(cache.get(path, meta), None);
+        // Also before it reaches the disk.
+        cache.put(path, meta, [9; 32]);
+        cache.forget(path);
+        cache.flush();
+        assert_eq!(cache.get(path, meta), None);
     }
 
     #[test]

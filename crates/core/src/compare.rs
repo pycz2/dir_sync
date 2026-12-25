@@ -93,13 +93,44 @@ struct Pair {
     conflict: bool,
 }
 
-fn pair_up(left: Vec<Entry>, right: Vec<Entry>) -> Vec<Pair> {
-    let mut right: Vec<Option<Entry>> = right.into_iter().map(Some).collect();
-    let index: HashMap<String, usize> = right
+/// Finds the entry with the same name on the right for each one on the left.
+/// A name written with other Unicode characters counts only if nobody has the exact one.
+fn partners(left: &[Entry], right: &[Entry]) -> Vec<Option<usize>> {
+    let exact: HashMap<&str, usize> = (right.iter().map(|e| e.name.as_str())).zip(0..).collect();
+    let mut found: Vec<Option<usize>> = left
+        .iter()
+        .map(|l| exact.get(l.name.as_str()).copied())
+        .collect();
+    let mut free = vec![true; right.len()];
+    found.iter().flatten().for_each(|i| free[*i] = false);
+    let mut loose: HashMap<Cow<str>, usize> = right
         .iter()
         .enumerate()
-        .map(|(i, e)| (nfc(&e.as_ref().unwrap().name).into_owned(), i))
+        .filter(|(i, _)| free[*i])
+        .map(|(i, e)| (nfc(&e.name), i))
         .collect();
+    for (l, slot) in left.iter().zip(&mut found) {
+        if slot.is_none() {
+            *slot = loose.remove(&nfc(&l.name));
+        }
+    }
+    found
+}
+
+/// Whether two entries with the same name differ, as far as this shows without reading.
+fn unlike(a: &Entry, b: &Entry, block: Option<Block>) -> bool {
+    let is_file = a.children.is_none();
+    a.block != b.block
+        || a.meta.size != b.meta.size
+        || a.link != b.link
+        || block == Some(Block::Unreadable)
+        // The contents of blocked files are never read, so only the date is left.
+        || block.is_some() && a.link.is_none() && is_file && !a.meta.same_time(&b.meta)
+}
+
+fn pair_up(left: Vec<Entry>, right: Vec<Entry>) -> Vec<Pair> {
+    let partners = partners(&left, &right);
+    let mut right: Vec<Option<Entry>> = right.into_iter().map(Some).collect();
     let mut pairs = Vec::with_capacity(left.len().max(right.len()));
     let mut add = |left: Option<Entry>, right: Option<Entry>, conflict: bool| {
         let any = left.as_ref().or(right.as_ref()).unwrap();
@@ -111,9 +142,8 @@ fn pair_up(left: Vec<Entry>, right: Vec<Entry>) -> Vec<Pair> {
             conflict,
         });
     };
-    for l in left {
-        let slot = index.get(nfc(&l.name).as_ref()).map(|i| &mut right[*i]);
-        match slot.and_then(Option::take) {
+    for (l, partner) in left.into_iter().zip(partners) {
+        match partner.and_then(|i| right[i].take()) {
             Some(r) if l.children.is_some() == r.children.is_some() => {
                 add(Some(l), Some(r), false);
             }
@@ -163,8 +193,7 @@ fn merge_dir(
         let status = match (&l, &r) {
             (Some(_), None) => Status::OnlyLeft,
             (None, _) => Status::OnlyRight,
-            (Some(a), Some(b)) if a.block != b.block => Status::Changed,
-            (Some(a), Some(b)) if a.meta.size != b.meta.size => Status::Changed,
+            (Some(a), Some(b)) if unlike(a, b, block) => Status::Changed,
             _ => Status::Same,
         };
         let (left_meta, right_meta) = (l.as_ref().map(|e| e.meta), r.as_ref().map(|e| e.meta));
@@ -264,7 +293,7 @@ impl<'a> Contents<'a> {
                 (l.size != r.size).then_some(Task {
                     node,
                     size: l.size.min(r.size),
-                    sample: self.req.mode != Mode::Full,
+                    sample: true,
                 })
             })
             .collect()
@@ -407,13 +436,19 @@ impl<'a> Contents<'a> {
         for task in tasks {
             self.check_stop()?;
             progress.set_current(self.tree.display_path(task.node));
-            let cut_off = hash::same_start(
-                &self.path(task.node, Side::Left),
-                &self.path(task.node, Side::Right),
-                task.size,
-                !task.sample,
-                progress,
-            );
+            let before = progress.bytes_done.load(Relaxed);
+            let start = |whole: bool, go_on: &dyn Fn(u64) -> bool| {
+                let [left, right] = Side::BOTH.map(|side| self.path(task.node, side));
+                hash::same_start(&left, &right, task.size, whole, go_on)
+            };
+            // A few pieces tell most changed files from cut-off ones.
+            let cut_off = start(false, &|_| !progress.stopped()).and_then(|alike| {
+                let count = |n| {
+                    progress.bytes_done.fetch_add(n, Relaxed);
+                    !progress.stopped()
+                };
+                Ok(alike && start(true, &count)?)
+            });
             self.check_stop()?;
             let node = &mut self.tree.nodes[task.node as usize];
             node.status = match cut_off {
@@ -425,7 +460,7 @@ impl<'a> Contents<'a> {
                 Ok(false) | Err(_) => Status::Changed,
             };
             progress.files_done.fetch_add(1, Relaxed);
-            progress.bytes_done.fetch_add(task.size, Relaxed);
+            progress.bytes_done.store(before + task.size, Relaxed);
         }
         Ok(())
     }
@@ -652,12 +687,18 @@ mod tests {
             .file(Right, "a", &long[..BLOCK], 0);
         f.file(Left, "b", "", 0).file(Right, "b", "text", 0);
         f.file(Left, "c", "tex", 0).file(Right, "c", "nope", 0);
+        // The difference is where the samples do not look.
+        let mut other = [&long[..], &long[..]].concat();
+        f.file(Left, "d", &other, 0);
+        other[300_000] ^= 1;
+        f.file(Right, "d", &other[..other.len() - 5], 0);
         for mode in [Mode::Normal, Mode::Full] {
             f.mode = mode;
             let tree = f.compare();
             assert_eq!(status(&tree, "a"), Status::Partial(Right));
             assert_eq!(status(&tree, "b"), Status::Partial(Left));
             assert_eq!(status(&tree, "c"), Status::Changed);
+            assert_eq!(status(&tree, "d"), Status::Changed);
         }
     }
 
@@ -746,6 +787,7 @@ mod tests {
             name: name.into(),
             meta: crate::model::Meta { size: 1, mtime: 0 },
             block: None,
+            link: None,
             children: None,
         };
         let nodes = merge(vec![entry("\u{439}")], vec![entry("\u{438}\u{306}")]);
@@ -753,10 +795,19 @@ mod tests {
         assert_eq!(nodes[0].status, Status::Same);
         assert_eq!(nodes[0].name_on(Right), "\u{438}\u{306}");
         assert_eq!(nodes[0].name_on(Left), "\u{439}");
-        // Two spellings side by side on one disk: only one of them finds a pair.
-        let both = vec![entry("\u{439}"), entry("\u{438}\u{306}")];
-        let nodes = merge(vec![entry("\u{439}")], both);
-        assert_eq!(nodes.len(), 2);
+        // Two spellings side by side on one disk: the exact one is the pair.
+        for turned in [false, true] {
+            let mut both = vec![entry("\u{439}"), entry("\u{438}\u{306}")];
+            if turned {
+                both.reverse();
+            }
+            for name in ["\u{439}", "\u{438}\u{306}"] {
+                let nodes = merge(vec![entry(name)], both.clone());
+                assert_eq!(nodes.len(), 2);
+                let pair = nodes.iter().find(|n| n.status == Status::Same).unwrap();
+                assert_eq!((pair.name_on(Left), pair.name_on(Right)), (name, name));
+            }
+        }
     }
 
     #[test]
@@ -808,6 +859,7 @@ mod tests {
         fn put(&self, _: &Path, _: crate::model::Meta, _: Hash) {
             self.0.stop();
         }
+        fn forget(&self, _: &Path) {}
         fn flush(&self) {}
     }
 
@@ -856,9 +908,37 @@ mod tests {
         }
         std::os::unix::fs::symlink("target", f.root(Left).join("mixed")).unwrap();
         f.file(Right, "mixed", "a file", 0);
+        std::os::unix::fs::symlink("here", f.root(Left).join("other")).unwrap();
+        std::os::unix::fs::symlink("away", f.root(Right).join("other")).unwrap();
         let tree = f.compare();
         assert_eq!(status(&tree, "both"), Status::Same);
+        assert_eq!(status(&tree, "other"), Status::Changed);
         assert_eq!(status(&tree, "mixed"), Status::Changed);
         assert_eq!(tree.node(1).block, Some(Block::Symlink));
+    }
+
+    #[test]
+    fn blocked_files_are_compared_by_date() {
+        let entry = |size, seconds: i64, block| Entry {
+            name: "f".into(),
+            meta: crate::model::Meta {
+                size,
+                mtime: seconds * 1_000_000_000,
+            },
+            block: Some(block),
+            link: None,
+            children: None,
+        };
+        let status = |a: &Entry, b: &Entry| merge(vec![a.clone()], vec![b.clone()])[0].status;
+        let old = entry(5, 0, Block::BadName);
+        assert_eq!(status(&old, &old), Status::Same);
+        assert_eq!(
+            status(&old, &entry(5, 100, Block::BadName)),
+            Status::Changed
+        );
+        assert_eq!(status(&old, &entry(6, 0, Block::BadName)), Status::Changed);
+        // Nobody knows what is inside.
+        let closed = entry(5, 0, Block::Unreadable);
+        assert_eq!(status(&closed, &closed), Status::Changed);
     }
 }

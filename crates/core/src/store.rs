@@ -306,8 +306,22 @@ impl Session {
         write_blob(&self.db, "info", &serde_json::to_vec(&self.info)?)
     }
 
-    pub fn save_tree(&self, tree: &Tree) -> Result<()> {
-        write_blob(&self.db, "tree", &pack(tree)?)
+    /// Stores a finished comparison together with the ticks it starts with, or nothing at all.
+    pub fn save_comparison(
+        &mut self,
+        tree: &Tree,
+        plan: &mut Plan,
+        action: Option<&Action>,
+    ) -> Result<()> {
+        self.info.state = State::Choosing;
+        self.info.updated = now();
+        let tx = self.db.transaction()?;
+        write_blob(&tx, "tree", &pack(tree)?)?;
+        if let Some(action) = action {
+            write_action(&tx, plan, action)?;
+        }
+        write_blob(&tx, "info", &serde_json::to_vec(&self.info)?)?;
+        Ok(tx.commit()?)
     }
 
     /// `None` if the comparison was never finished.
@@ -329,23 +343,7 @@ impl Session {
     /// Stores a new action. Call it right after the plan has recorded one.
     pub fn save_action(&mut self, plan: &mut Plan, action: &Action) -> Result<()> {
         let tx = self.db.transaction()?;
-        let before = plan.cursor() as i64 - 1;
-        tx.execute(
-            "DELETE FROM history WHERE seq IN
-                 (SELECT seq FROM history ORDER BY seq LIMIT -1 OFFSET ?)",
-            [before],
-        )?;
-        tx.execute("INSERT INTO history (action) VALUES (?)", [pack(action)?])?;
-        let dropped = plan.trim(HISTORY_LIMIT);
-        if dropped > 0 {
-            tx.execute(
-                "DELETE FROM history WHERE seq IN
-                     (SELECT seq FROM history ORDER BY seq LIMIT ?)",
-                [dropped as i64],
-            )?;
-            write_blob(&tx, "base", &pack(plan.base())?)?;
-        }
-        write_cursor(&tx, plan)?;
+        write_action(&tx, plan, action)?;
         Ok(tx.commit()?)
     }
 
@@ -396,6 +394,26 @@ impl Session {
     }
 }
 
+fn write_action(db: &Connection, plan: &mut Plan, action: &Action) -> Result<()> {
+    let before = plan.cursor() as i64 - 1;
+    db.execute(
+        "DELETE FROM history WHERE seq IN
+             (SELECT seq FROM history ORDER BY seq LIMIT -1 OFFSET ?)",
+        [before],
+    )?;
+    db.execute("INSERT INTO history (action) VALUES (?)", [pack(action)?])?;
+    let dropped = plan.trim(HISTORY_LIMIT);
+    if dropped > 0 {
+        db.execute(
+            "DELETE FROM history WHERE seq IN
+                 (SELECT seq FROM history ORDER BY seq LIMIT ?)",
+            [dropped as i64],
+        )?;
+        write_blob(db, "base", &pack(plan.base())?)?;
+    }
+    write_cursor(db, plan)
+}
+
 fn write_cursor(db: &Connection, plan: &Plan) -> Result<()> {
     write_blob(db, "cursor", &postcard::to_stdvec(&plan.cursor())?)
 }
@@ -441,9 +459,10 @@ mod tests {
         let id = s.info.id.clone();
         assert!(s.load_tree().unwrap().is_none());
         assert!(s.load_view().unwrap().is_none());
-        s.save_tree(&t).unwrap();
         s.save_view(b"view").unwrap();
         let mut plan = Plan::new(t.len());
+        s.save_comparison(&t, &mut plan, None).unwrap();
+        assert_eq!(s.info.state, State::Choosing);
         for side in [Left, Right, Left] {
             let action = plan.set(&t, [0], side, true, Label::Tick).unwrap().clone();
             s.save_action(&mut plan, &action).unwrap();
@@ -470,6 +489,22 @@ mod tests {
         jobs[0].written = 3;
         s.save_job(&jobs[0]).unwrap();
         assert_eq!(s.load_jobs().unwrap()[0].written, 3);
+    }
+
+    #[test]
+    fn a_comparison_is_saved_with_its_first_ticks() {
+        let (_dir, lib) = library();
+        let t = sample();
+        let mut s = lib.create(new("/left")).unwrap();
+        let mut plan = Plan::new(t.len());
+        let old = [("a".to_string(), Right)];
+        let action = plan.inherit(&t, &old).unwrap().clone();
+        s.save_comparison(&t, &mut plan, Some(&action)).unwrap();
+        let s = lib.load(&s.info.id).unwrap();
+        assert_eq!(s.info.state, State::Choosing);
+        assert_eq!(s.load_tree().unwrap().unwrap(), t);
+        assert_eq!(s.load_plan(&t).unwrap(), plan);
+        assert!(plan.is_ticked(0, Right));
     }
 
     #[test]

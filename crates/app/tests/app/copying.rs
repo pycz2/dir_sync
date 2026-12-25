@@ -163,6 +163,7 @@ fn after_a_crash() {
     let mut b = Bench::new();
     b.write("left/a", "1");
     b.write("left/b", "2");
+    b.write("right/stay", "3");
     b.compare();
     b.click("Missing to the right");
     b.click("Review the plan");
@@ -173,11 +174,66 @@ fn after_a_crash() {
     session.info.state = State::Running;
     session.touch().unwrap();
     b.restart();
-    b.expect("Last time the program closed in the middle of the work.");
+    const NOTE: &str = "The copying was cut off. The latest copies will be checked";
+    b.expect(NOTE);
+    // The disk is not there at the first try. The check still has to come.
+    fs::rename(b.path("right"), b.path("away")).unwrap();
+    b.run(Cmd::ContinueCopy);
+    b.settle();
+    b.expect("The right folder is gone.");
+    assert_eq!(b.session().info.state, State::Running);
+    fs::rename(b.path("away"), b.path("right")).unwrap();
+    b.restart();
+    b.expect(NOTE);
     b.click("Continue");
     b.settle();
     assert_eq!(b.read("right/a") + &b.read("right/b"), "12");
-    assert!(!b.sees("Last time"));
+    assert!(!b.sees(NOTE));
+}
+
+#[test]
+fn damaged_copies_are_repaired_after_a_crash() {
+    let mut b = Bench::new();
+    b.write("left/a", "important");
+    b.write("left/b", "2");
+    b.compare();
+    b.click("Missing to the right");
+    b.copy();
+    b.window.state_mut().close();
+    let mut session = b.session();
+    session.info.state = State::Running;
+    session.touch().unwrap();
+    fs::remove_file(b.path("right/a")).unwrap();
+    b.restart();
+    b.expect("Paused");
+    b.click("Continue");
+    b.settle();
+    b.expect("2 of 2");
+    b.expect("Finished");
+    assert_eq!(b.read("right/a"), "important");
+}
+
+#[test]
+fn a_file_dropped_from_the_plan_stays_dropped_after_a_restart() {
+    let mut b = Bench::new();
+    for name in ["a", "b"] {
+        b.write(&format!("left/{name}"), "new text");
+        b.write(&format!("right/{name}"), "old");
+    }
+    b.compare();
+    b.tick(Side::Left, "a");
+    b.tick(Side::Left, "b");
+    b.click("Review the plan");
+    b.work().set_state(State::Paused).unwrap();
+    b.restart();
+    b.expect("Paused");
+    b.click("Change the plan");
+    b.tick(Side::Left, "b");
+    b.restart();
+    b.run(Cmd::ContinueCopy);
+    b.settle();
+    assert_eq!(b.read("right/a"), "new text");
+    assert_eq!(b.read("right/b"), "old");
 }
 
 #[test]

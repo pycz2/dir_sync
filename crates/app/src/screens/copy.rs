@@ -103,7 +103,8 @@ fn working(ui: &mut Ui, lang: Lang, task: &CopyTask, cmd: &mut Option<Cmd>) {
 }
 
 fn resting(ui: &mut Ui, lang: Lang, work: &Workspace, tally: &Tally, cmd: &mut Option<Cmd>) {
-    let more = tally.pending() > 0;
+    // After a crash even finished files need another look.
+    let more = tally.pending() > 0 || work.after_crash;
     title(ui, lang.t(if more { Text::Paused } else { Text::Finished }));
     let share = if tally.total == 0 {
         1.0

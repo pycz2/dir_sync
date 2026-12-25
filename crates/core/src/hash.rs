@@ -19,6 +19,8 @@ const PIECE: usize = 64 * 1024;
 pub trait HashStore: Sync {
     fn get(&self, path: &Path, meta: Meta) -> Option<Hash>;
     fn put(&self, path: &Path, meta: Meta, hash: Hash);
+    /// The file has another content now, maybe with the same size and date.
+    fn forget(&self, path: &Path);
     fn flush(&self);
 }
 
@@ -30,6 +32,7 @@ impl HashStore for NoStore {
         None
     }
     fn put(&self, _: &Path, _: Meta, _: Hash) {}
+    fn forget(&self, _: &Path) {}
     fn flush(&self) {}
 }
 
@@ -101,13 +104,14 @@ fn offsets(size: u64, count: u64) -> Vec<u64> {
 
 /// Whether the first `size` bytes of both files are equal.
 ///
-/// Reads 16 pieces, or everything if `whole` is set.
+/// Reads 16 pieces, or everything if `whole` is set. `go_on` gets the size of
+/// each piece before it is read and can end the work.
 pub fn same_start(
     a: &Path,
     b: &Path,
     size: u64,
     whole: bool,
-    progress: &Progress,
+    go_on: &dyn Fn(u64) -> bool,
 ) -> io::Result<bool> {
     let (mut a, mut b) = (File::open(a)?, File::open(b)?);
     let step = if whole { BLOCK } else { PIECE };
@@ -118,10 +122,10 @@ pub fn same_start(
         offsets(size, 16)
     };
     for at in starts {
-        if progress.stopped() {
+        let len = (size - at).min(step as u64) as usize;
+        if !go_on(len as u64) {
             return Err(stopped());
         }
-        let len = (size - at).min(step as u64) as usize;
         a.seek(SeekFrom::Start(at))?;
         b.seek(SeekFrom::Start(at))?;
         let n = read_full(&mut a, &mut buf_a[..len])?;
@@ -169,7 +173,7 @@ mod tests {
         assert_eq!(progress.snapshot().bytes_done, data.len() as u64);
         progress.stop();
         assert!(hash_file(&path, &progress).is_err());
-        assert!(same_start(&path, &path, 10, true, &progress).is_err());
+        assert!(same_start(&path, &path, 10, true, &|_| false).is_err());
     }
 
     #[test]
@@ -196,25 +200,26 @@ mod tests {
         let long: Vec<u8> = (0..3 * BLOCK).map(|i| (i % 251) as u8).collect();
         fs::write(&a, &long).unwrap();
         fs::write(&b, &long[..2 * BLOCK]).unwrap();
-        let progress = Progress::default();
+        let go_on = |_| true;
         let size = 2 * BLOCK as u64;
         for whole in [false, true] {
-            assert!(same_start(&a, &b, size, whole, &progress).unwrap());
-            assert!(same_start(&a, &b, 0, whole, &progress).unwrap());
+            assert!(same_start(&a, &b, size, whole, &go_on).unwrap());
+            assert!(same_start(&a, &b, 0, whole, &go_on).unwrap());
             // Shorter than it claims to be.
-            assert!(!same_start(&a, &b, size + 10, whole, &progress).unwrap());
+            assert!(!same_start(&a, &b, size + 10, whole, &go_on).unwrap());
         }
         let mut other = long[..2 * BLOCK].to_vec();
         *other.last_mut().unwrap() ^= 1;
         fs::write(&b, &other).unwrap();
-        assert!(!same_start(&a, &b, size, false, &progress).unwrap());
-        assert!(!same_start(&a, &b, size, true, &progress).unwrap());
+        assert!(!same_start(&a, &b, size, false, &go_on).unwrap());
+        assert!(!same_start(&a, &b, size, true, &go_on).unwrap());
     }
 
     #[test]
     fn no_store_forgets() {
         let meta = Meta { size: 1, mtime: 1 };
         NoStore.put(Path::new("x"), meta, [0; 32]);
+        NoStore.forget(Path::new("x"));
         NoStore.flush();
         assert_eq!(NoStore.get(Path::new("x"), meta), None);
     }
