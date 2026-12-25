@@ -1,0 +1,88 @@
+# Builds the packages for all systems and starts each of them once.
+name: Build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: packaging/macos.sh
+      - name: Start the program from the disk image
+        run: |
+          mkdir -p data shots
+          hdiutil attach -nobrowse -mountpoint "$PWD/image" dist/*.dmg
+          DIR_SYNC_DATA=$PWD/data "$PWD/image/Dir Sync.app/Contents/MacOS/dir_sync" &
+          sleep 10
+          screencapture -x shots/macos.png || true
+          kill -0 $! && test -f data/hashes.sqlite
+          kill $!
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: package-macos, path: dist/*.dmg, if-no-files-found: error }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: shot-macos, path: shots }
+
+  linux:
+    # The oldest supported system, so that the program also runs on newer ones.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: packaging/linux.sh
+      - name: Start the AppImage on a virtual screen
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq xvfb imagemagick mesa-vulkan-drivers libgl1-mesa-dri libxkbcommon-x11-0
+          mkdir -p data shots
+          export DISPLAY=:9 DIR_SYNC_DATA=$PWD/data APPIMAGE_EXTRACT_AND_RUN=1
+          Xvfb :9 -screen 0 1300x860x24 &
+          sleep 2
+          dist/*.AppImage &
+          sleep 15
+          import -window root shots/linux.png
+          kill -0 $! && test -f data/hashes.sqlite
+          kill $!
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: package-linux, path: dist/*.AppImage, if-no-files-found: error }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: shot-linux, path: shots }
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: |
+          cargo build --release --locked --package dir_sync
+          mkdir -p dist
+          cp target/release/dir_sync.exe "dist/DirSync-$(packaging/version.sh)-windows-x64.exe"
+      - name: Start the program
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force data, shots | Out-Null
+          $env:DIR_SYNC_DATA = "$PWD\data"
+          $program = Start-Process (Get-Item dist\*.exe) -PassThru
+          Start-Sleep 10
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $picture = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+          $picture.Save("$PWD\shots\windows.png")
+          if ($program.HasExited) { throw "The program closed with code $($program.ExitCode)" }
+          if (-not (Test-Path data\hashes.sqlite)) { throw "The program did not get to work" }
+          Stop-Process $program
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: package-windows, path: dist/*.exe, if-no-files-found: error }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with: { name: shot-windows, path: shots }

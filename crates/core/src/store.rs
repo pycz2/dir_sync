@@ -52,6 +52,10 @@ impl Info {
             Side::Right => &self.right,
         })
     }
+
+    pub fn roots(&self) -> [&Path; 2] {
+        Side::BOTH.map(|side| self.root(side))
+    }
 }
 
 /// Settings for a new session.

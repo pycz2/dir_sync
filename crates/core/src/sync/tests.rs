@@ -370,6 +370,30 @@ fn a_paused_file_continues_from_the_same_place() {
 }
 
 #[test]
+fn progress_inside_a_large_file_is_noted() {
+    let mut w = World::new(&[]);
+    w.write(Left, "f", b"", 1000);
+    let file = OpenOptions::new().write(true).open(w.at(Left, "f"));
+    file.unwrap().set_len(FLUSH_EVERY + 5).unwrap();
+    w.compare();
+    w.tick(Left, &["f"]);
+    let mut broken = Probe {
+        broken: true,
+        ..Probe::default()
+    };
+    let result = w.run_with(&mut broken, &Progress::default());
+    assert_eq!(result, Err(Pause::Store("no room".into())));
+    assert_eq!(w.jobs[0].written, FLUSH_EVERY);
+
+    fs::remove_file(w.part(Right, "f")).unwrap();
+    let mut probe = Probe::default();
+    w.run_with(&mut probe, &Progress::default()).unwrap();
+    let notes: Vec<_> = probe.updates.iter().map(|(_, j)| &j.state).collect();
+    assert_eq!(notes, [&JobState::Pending, &JobState::Done]);
+    assert_eq!(probe.updates[0].1.written, FLUSH_EVERY);
+}
+
+#[test]
 fn a_damaged_part_is_not_trusted() {
     let mut w = World::new(&[]);
     let data = big(4);

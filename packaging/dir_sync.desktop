@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Dir Sync
+Comment=Compare two folders and copy the differences
+Comment[ru]=Сравнить две папки и скопировать различия
+Exec=dir_sync
+Icon=dir_sync
+Terminal=false
+Categories=Utility;FileTools;
+StartupWMClass=io.github.pycz2.dir_sync

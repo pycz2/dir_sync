@@ -156,8 +156,12 @@ fn part_path(setup: &Setup, job: &Job) -> PathBuf {
 
 /// Deletes temporary files of jobs that will not be finished.
 pub fn remove_parts<'j>(setup: &Setup, jobs: impl IntoIterator<Item = &'j Job>) {
-    for job in jobs.into_iter().filter(|j| j.written > 0) {
-        let _ = fs::remove_file(part_path(setup, job));
+    // After a crash the record of the running job may be missing its progress.
+    let mut running = true;
+    for job in jobs {
+        if job.written > 0 || job.is_pending() && std::mem::take(&mut running) {
+            let _ = fs::remove_file(part_path(setup, job));
+        }
     }
 }
 
