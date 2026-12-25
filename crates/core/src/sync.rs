@@ -21,10 +21,23 @@ use crate::store::{StoreError, now};
 /// Large files are flushed to the disk, and their progress saved, this often.
 const FLUSH_EVERY: u64 = 64 * 1024 * 1024;
 /// Small files are flushed together this often.
-const FLUSH_PAUSE: Duration = Duration::from_secs(30);
+const FLUSH_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 30_000 });
 /// After a crash, jobs finished in this many last seconds are checked again.
-/// Older ones were flushed for certain.
+/// Older ones were flushed for certain, because every flush ends before the
+/// next job does.
 const RECHECK_SECONDS: i64 = 60;
+
+/// What is known about the time before this run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// Nothing special.
+    Normal,
+    /// The last run ended without a proper stop, or the disk could not keep
+    /// the data. The latest copies have to be checked.
+    AfterCrash,
+    /// The same, and the user has said that an empty root folder is the right one.
+    Emptied,
+}
 
 pub struct Setup<'a> {
     pub tree: &'a Tree,
@@ -35,8 +48,7 @@ pub struct Setup<'a> {
     /// Folder name for replaced files, or `None` to drop them.
     pub backup: Option<&'a str>,
     pub verify: bool,
-    /// The last run ended without a proper stop.
-    pub after_crash: bool,
+    pub start: Start,
     pub progress: &'a Progress,
     /// Has to forget the hashes of files that get new content.
     pub hashes: &'a dyn HashStore,
@@ -60,8 +72,7 @@ pub enum Pause {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stop {
     pub why: Pause,
-    /// The latest copies may be damaged, as after a crash. The next run has to
-    /// start with `after_crash`.
+    /// The latest copies may be damaged, so the next run must not be `Normal`.
     pub recheck: bool,
 }
 
@@ -72,6 +83,11 @@ pub trait Sink {
     /// Called before each block is written. Tests use it to cause failures.
     fn before_write(&mut self, _written: u64) -> io::Result<()> {
         Ok(())
+    }
+
+    /// Puts everything written to the disk of `root` on it. Tests make it fail.
+    fn flush(&mut self, root: &Path) -> io::Result<()> {
+        flush_disk(root)
     }
 }
 
@@ -94,15 +110,22 @@ pub fn run(setup: &Setup, jobs: &mut [Job], sink: &mut dyn Sink) -> Result<(), S
         volumes: [0; 2],
         setup,
         sink,
-        recheck: setup.after_crash,
+        recheck: setup.start != Start::Normal,
+        emptied: [false; 2],
         unflushed: [false; 2],
+        flush_failed: false,
         flushed_at: Instant::now(),
     };
     let result = run_all(&mut runner, jobs);
-    let flushed = runner.flush();
+    // The system reports lost data only once, so a second try would hide it.
+    let flushed = if runner.flush_failed {
+        Ok(())
+    } else {
+        runner.flush()
+    };
     result.and(flushed).map_err(|why| Stop {
         why,
-        recheck: runner.recheck || runner.unflushed != [false; 2],
+        recheck: runner.recheck || runner.flush_failed,
     })
 }
 
@@ -127,10 +150,6 @@ fn run_all(runner: &mut Runner, jobs: &mut [Job]) -> Result<(), Pause> {
         }
         if progress.stopped() {
             return Err(Pause::User);
-        }
-        if job.size >= FLUSH_EVERY {
-            // It will take long, so the small files before it should not wait.
-            runner.flush()?;
         }
         progress.set_current(setup.tree.display_path(job.node));
         let before = progress.bytes_done.load(Relaxed) - job.written;
@@ -160,9 +179,7 @@ fn run_all(runner: &mut Runner, jobs: &mut [Job]) -> Result<(), Pause> {
             .sink
             .update(index, job)
             .map_err(|e| Pause::Store(e.0))?;
-        if runner.flushed_at.elapsed() > FLUSH_PAUSE {
-            runner.flush()?;
-        }
+        runner.flush_in_time()?;
     }
     Ok(())
 }
@@ -173,8 +190,11 @@ struct Runner<'a, 'b> {
     volumes: [u64; 2],
     /// The latest copies of the last run still have to be checked.
     recheck: bool,
+    /// Sides where the root folder is empty and the user has agreed to that.
+    emptied: [bool; 2],
     /// Sides with new files that may not be on the disk yet.
     unflushed: [bool; 2],
+    flush_failed: bool,
     flushed_at: Instant,
 }
 
@@ -243,14 +263,26 @@ impl Runner<'_, '_> {
             if !self.unflushed[side.index()] {
                 continue;
             }
-            let result = flush_disk(root(self.setup, side));
+            let result = self.sink.flush(root(self.setup, side));
+            self.flush_failed = true;
             if let Some(side) = self.lost_root() {
                 return Err(Pause::RootGone(side));
             }
-            result.map_err(|e| Pause::WriteFailed(side, e.to_string()))?;
+            result.map_err(|err| match err.kind() {
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Pause::DiskFull(side),
+                _ => Pause::WriteFailed(side, err.to_string()),
+            })?;
+            self.flush_failed = false;
             self.unflushed[side.index()] = false;
         }
         self.flushed_at = Instant::now();
+        Ok(())
+    }
+
+    fn flush_in_time(&mut self) -> Result<(), Pause> {
+        if self.flushed_at.elapsed() > FLUSH_PAUSE {
+            self.flush()?;
+        }
         Ok(())
     }
 
@@ -272,7 +304,10 @@ impl Runner<'_, '_> {
             let here = |id| tree.abs_path(id, side, root).symlink_metadata().is_ok();
             let kept = root.join(BACKUP_DIR).exists();
             if known && !kept && !top().any(here) {
-                return Err(Pause::RootEmpty(side));
+                if self.setup.start != Start::Emptied {
+                    return Err(Pause::RootEmpty(side));
+                }
+                self.emptied[side.index()] = true;
             }
         }
         Ok(())
@@ -308,9 +343,18 @@ impl Runner<'_, '_> {
     /// Looks again at jobs that were finished just before a crash.
     fn recheck(&mut self, jobs: &mut [Job]) -> Result<(), Pause> {
         let last = jobs.iter().map(|j| j.finished_at).max().unwrap_or(0);
-        for (index, job) in jobs.iter_mut().enumerate() {
+        let emptied = self.emptied;
+        let doubtful = |job: &Job| {
             let recent = job.finished_at >= last - RECHECK_SECONDS;
-            if !(recent && job.state == JobState::Done) {
+            job.state == JobState::Done && (recent || emptied[job.source.other().index()])
+        };
+        for job in jobs.iter().filter(|j| doubtful(j)) {
+            self.unflushed[job.source.other().index()] = true;
+        }
+        // The check has to see what is on the disk, not what is in memory.
+        self.flush()?;
+        for (index, job) in jobs.iter_mut().enumerate() {
+            if !doubtful(job) {
                 continue;
             }
             let progress = self.setup.progress;
@@ -342,27 +386,36 @@ impl Runner<'_, '_> {
             return JobState::Pending;
         }
         let p = self.places(job);
-        let node = self.setup.tree.node(job.node);
-        let from = file_meta(&p.source).ok().flatten();
-        let Some(from) = from.filter(|m| node.meta(job.source).is_some_and(|e| m.matches(&e)))
-        else {
-            return JobState::Done; // There is nothing left to compare with.
+        let Ok(Some(target)) = file_meta(&p.target) else {
+            return JobState::Pending; // If it cannot be made again, the reason is shown.
         };
-        match file_meta(&p.target) {
-            Err(_) => JobState::Done,
-            Ok(None) => JobState::Pending,
-            Ok(Some(to)) if to.size == from.size && self.same_content(&p, from.size) => {
-                JobState::Done
-            }
-            Ok(Some(to)) if to.same_time(&from) => JobState::Pending,
+        let node = self.setup.tree.node(job.node);
+        let is = |side, meta: Meta| node.meta(side).is_some_and(|m| m.matches(&meta));
+        // A disk that has lost its last changes shows the old version again.
+        let old = is(job.source.other(), target);
+        let source = file_meta(&p.source).ok().flatten();
+        let good = match source.filter(|m| is(job.source, *m)) {
+            Some(source) => target.size == source.size && self.same_content(&p, source.size),
+            // There is nothing left to compare with.
+            None => is(job.source, target) && !old,
+        };
+        let ours = node.meta(job.source).is_some_and(|m| m.same_time(&target));
+        if good {
+            JobState::Done
+        } else if old || ours {
+            JobState::Pending
+        } else {
             // Another date means that someone has worked with the copy since.
-            Ok(Some(_)) => JobState::Skipped(SkipReason::TargetChanged),
+            JobState::Skipped(SkipReason::TargetChanged)
         }
     }
 
     fn same_content(&self, p: &Places, size: u64) -> bool {
         let go_on = |_| !self.setup.progress.stopped();
-        same_start(&p.source, &p.target, size, true, &go_on).unwrap_or(false)
+        let open = || Ok((File::open(&p.source)?, open_uncached(&p.target)?));
+        open()
+            .and_then(|(source, target)| same_start(source, target, size, true, &go_on))
+            .unwrap_or(false)
     }
 
     fn job(&mut self, index: usize, job: &mut Job) -> Step {
@@ -462,18 +515,18 @@ impl Runner<'_, '_> {
         if self.setup.progress.stopped() {
             return Err(Fail::Pause(Pause::User));
         }
-        // Our own damaged copy still has the date of the source. If someone has
-        // changed it since, it is theirs.
-        job.redo &= !taken || target.is_some_and(|t| t.same_time(&source));
-        let ours = looks_same && (self.setup.after_crash || self.setup.backup.is_some());
+        let again = job.redo || self.setup.start != Start::Normal;
+        // After a crash a file with the date of the source is our own damaged
+        // copy. If someone has changed it since, it is theirs.
+        let ours = again && target.is_some_and(|t| t.same_time(&source))
+            || looks_same && self.setup.backup.is_some();
+        // The old file may have been set aside just before a crash.
+        let lost = !taken && (again || p.part.exists());
         match node.meta(to) {
-            _ if job.redo || ours => {}
-            None => require(!taken, SkipReason::TargetExists)?,
+            None => require(!taken || ours, SkipReason::TargetExists)?,
             Some(expected) => {
-                // The old file may have been set aside just before a crash.
-                let aside = !taken && p.part.exists();
                 let same = target.is_some_and(|t| t.matches(&expected));
-                require(same || aside, SkipReason::TargetChanged)?;
+                require(same || ours || lost, SkipReason::TargetChanged)?;
             }
         }
 
@@ -553,6 +606,8 @@ impl Runner<'_, '_> {
             if progress.stopped() {
                 return Err(Fail::Pause(Pause::User));
             }
+            // Finished small files should not wait for a large one.
+            self.flush_in_time().map_err(Fail::Pause)?;
             let n = read_full(&mut source, &mut buf).map_err(|e| self.fail(e, from))?;
             if n == 0 {
                 break;
@@ -599,8 +654,11 @@ impl Runner<'_, '_> {
             let part = OpenOptions::new().write(true).open(&p.part);
             let _ = part.and_then(|f| f.set_modified(time));
         }
-        match self.setup.backup.filter(|_| replace && !job.redo) {
-            Some(run) => self.swap(job, p, run)?,
+        match self.setup.backup.filter(|_| replace) {
+            Some(run) => {
+                let old = self.place_for_old(job, run)?;
+                swap(&p.part, &p.target, &old, &|a, b| fs::rename(a, b))?;
+            }
             None => fs::rename(&p.part, &p.target)?,
         }
         // Not earlier: a read-only temporary file could not be continued after a crash.
@@ -608,25 +666,53 @@ impl Runner<'_, '_> {
         Ok(())
     }
 
-    /// Puts the new file in place and keeps the old one among the replaced files.
-    fn swap(&self, job: &Job, p: &Places, run: &str) -> io::Result<()> {
+    /// A free name among the replaced files.
+    fn place_for_old(&self, job: &Job, run: &str) -> io::Result<PathBuf> {
         let side = job.source.other();
         let root = root(self.setup, side);
         let rel = self.setup.tree.rel_path(job.node, side);
-        let old = root.join(BACKUP_DIR).join(run).join(rel);
-        make_dirs(root, old.parent().unwrap_or(&old))?;
-        // With a second name for the old file there is no moment without any file.
-        if fs::hard_link(&p.target, &old).is_ok() {
-            if fs::rename(&p.part, &p.target).is_ok() {
-                return Ok(());
+        let wanted = root.join(BACKUP_DIR).join(run).join(rel);
+        make_dirs(root, wanted.parent().unwrap_or(&wanted))?;
+        let mut place = wanted.clone();
+        for n in 2.. {
+            if stat(&place)?.is_none() {
+                break;
             }
-            fs::remove_file(&old)?;
+            let mut name = wanted.file_name().unwrap_or_default().to_owned();
+            name.push(format!(" ({n})"));
+            place.set_file_name(name);
         }
-        fs::rename(&p.target, &old)?;
-        fs::rename(&p.part, &p.target).inspect_err(|_| {
-            let _ = fs::rename(&old, &p.target);
-        })
+        Ok(place)
     }
+}
+
+/// Puts `part` in place of `target` and keeps the old file as `old`. If
+/// anything goes wrong, the old file is still there under one of the two names.
+fn swap(
+    part: &Path,
+    target: &Path,
+    old: &Path,
+    rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // With a second name for the old file there is no moment without any file.
+    if fs::hard_link(target, old).is_ok() {
+        let Err(err) = rename(part, target) else {
+            return Ok(());
+        };
+        // Network disks can report an error for a rename that has worked. Then
+        // the second name is the only one left.
+        if !same_file::is_same_file(target, old).unwrap_or(false) {
+            return Err(err);
+        }
+        fs::remove_file(old)?;
+    }
+    rename(target, old)
+        .and_then(|()| rename(part, target))
+        .inspect_err(|_| {
+            if matches!(stat(target), Ok(None)) {
+                let _ = rename(old, target);
+            }
+        })
 }
 
 /// How many first bytes of `part` are the same as in `source`, in whole blocks.

@@ -214,6 +214,31 @@ fn damaged_copies_are_repaired_after_a_crash() {
 }
 
 #[test]
+fn an_empty_folder_can_be_filled_again() {
+    let mut b = Bench::new();
+    b.write("left/a", "1");
+    b.write("left/b", "2");
+    b.write("left/c", "3");
+    b.compare();
+    b.tick(Side::Left, "a");
+    b.tick(Side::Left, "b");
+    b.copy();
+    for name in ["a", "b"] {
+        fs::remove_file(b.path(&format!("right/{name}"))).unwrap();
+    }
+    b.click("Change the plan");
+    b.tick(Side::Left, "c");
+    b.copy();
+    b.expect("The right folder has none of the known files.");
+    assert!(!b.exists("right/c"));
+    b.click("The disk is connected, continue");
+    b.settle();
+    b.expect("Finished");
+    let copied = ["a", "b", "c"].map(|name| b.read(&format!("right/{name}")));
+    assert_eq!(copied, ["1", "2", "3"]);
+}
+
+#[test]
 fn a_file_dropped_from_the_plan_stays_dropped_after_a_restart() {
     let mut b = Bench::new();
     for name in ["a", "b"] {

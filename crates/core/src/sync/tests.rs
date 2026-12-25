@@ -17,6 +17,9 @@ struct Probe<'a> {
     updates: Vec<(usize, Job)>,
     on_write: Option<Box<dyn FnMut(u64) -> io::Result<()> + 'a>>,
     broken: bool,
+    /// Results of the next flushes.
+    flushes: Vec<io::Result<()>>,
+    flushed: usize,
 }
 
 impl Sink for Probe<'_> {
@@ -31,6 +34,14 @@ impl Sink for Probe<'_> {
     fn before_write(&mut self, written: u64) -> io::Result<()> {
         self.on_write.as_mut().map_or(Ok(()), |f| f(written))
     }
+
+    fn flush(&mut self, root: &Path) -> io::Result<()> {
+        self.flushed += 1;
+        if self.flushes.is_empty() {
+            return flush_disk(root);
+        }
+        self.flushes.remove(0)
+    }
 }
 
 struct World {
@@ -41,6 +52,7 @@ struct World {
     backup: bool,
     verify: bool,
     after_crash: bool,
+    emptied: bool,
 }
 
 impl World {
@@ -57,6 +69,7 @@ impl World {
             backup: true,
             verify: false,
             after_crash: false,
+            emptied: false,
         };
         for (side, path, data) in files {
             world.write(*side, path, data.as_bytes(), 1000);
@@ -115,7 +128,11 @@ impl World {
             session: "t",
             backup: self.backup.then_some("run"),
             verify: self.verify,
-            after_crash: self.after_crash,
+            start: match (self.emptied, self.after_crash) {
+                (true, _) => Start::Emptied,
+                (_, true) => Start::AfterCrash,
+                _ => Start::Normal,
+            },
             progress,
             hashes: &NoStore,
         };
@@ -666,10 +683,9 @@ fn recent_copies_are_checked_after_a_crash() {
         "broken!!",
         "too long ago to be checked"
     );
-    assert!(
-        !w.at(Right, BACKUP_DIR).exists(),
-        "a damaged copy is not worth keeping"
-    );
+    // It looked like our copy, but nobody can know for sure.
+    let kept = fs::read(w.at(Right, ".dir_sync_old/run/bad")).unwrap();
+    assert_eq!(kept, b"import\0\0\0");
     let good = w.tree.find("good").unwrap();
     assert!(probe.updates.iter().all(|(_, job)| job.node != good));
     // The same check with a broken session file.
@@ -752,6 +768,235 @@ fn an_empty_mount_point_is_noticed_after_the_first_file_too() {
     fs::remove_file(w.at(Right, "a")).unwrap();
     assert_eq!(w.run(), Err(Pause::RootEmpty(Right)));
     assert!(w.files(Right).is_empty());
+}
+
+#[test]
+fn a_lost_replacement_is_repeated_and_keeps_the_old_version() {
+    // With the same date the old version looks like a damaged copy.
+    for date in [500, 1000] {
+        let mut w = World::new(&[(Left, "a", "left text"), (Right, "stay", "x")]);
+        w.write(Right, "a", b"old", date);
+        w.compare();
+        w.tick(Left, &["a"]);
+        w.run().unwrap();
+        // The disk went away before the flush, and nothing of that is left.
+        fs::remove_dir_all(w.at(Right, BACKUP_DIR)).unwrap();
+        w.write(Right, "a", b"old", date);
+        w.after_crash = true;
+        w.run().unwrap();
+        assert_eq!(*w.state("a"), JobState::Done);
+        assert_eq!(w.text(Right, "a"), "left text");
+        assert_eq!(w.text(Right, ".dir_sync_old/run/a"), "old");
+    }
+}
+
+#[test]
+fn a_lost_copy_of_a_changed_source_is_not_done() {
+    let mut w = World::new(&[
+        (Left, "edited", "aaa"),
+        (Left, "gone", "bbb"),
+        (Left, "fine", "ccc"),
+        (Left, "cut", "ddd"),
+        (Right, "stay", "x"),
+    ]);
+    w.tick(Left, &["edited", "gone", "fine", "cut"]);
+    w.run().unwrap();
+    fs::remove_file(w.at(Right, "edited")).unwrap();
+    fs::remove_file(w.at(Right, "gone")).unwrap();
+    w.write(Right, "cut", b"d", 1000);
+    w.write(Left, "edited", b"edited later", 9000);
+    for name in ["gone", "fine", "cut"] {
+        fs::remove_file(w.at(Left, name)).unwrap();
+    }
+    w.after_crash = true;
+    w.run().unwrap();
+    assert_eq!(*w.skipped("edited"), SkipReason::SourceChanged);
+    assert_eq!(*w.skipped("gone"), SkipReason::SourceGone);
+    assert_eq!(*w.skipped("cut"), SkipReason::SourceGone);
+    // Everything that is still known about this one is right.
+    assert_eq!(*w.state("fine"), JobState::Done);
+}
+
+#[test]
+fn a_cut_off_copy_that_was_not_noted_down_is_repaired() {
+    for old in [false, true] {
+        let mut w = World::new(&[(Left, "a", "new text"), (Right, "stay", "x")]);
+        if old {
+            w.write(Right, "a", b"old", 500);
+            w.compare();
+        }
+        w.tick(Left, &["a"]);
+        // The name and the date reached the disk, the data did not.
+        w.write(Right, "a", b"", 1000);
+        w.after_crash = true;
+        w.run().unwrap();
+        assert_eq!(w.text(Right, "a"), "new text");
+    }
+}
+
+#[test]
+fn a_replacement_that_vanished_in_a_crash_is_made_again() {
+    let mut w = World::new(&[
+        (Left, "a", "new text"),
+        (Right, "a", "old"),
+        (Right, "stay", "x"),
+    ]);
+    w.tick(Left, &["a"]);
+    fs::remove_file(w.at(Right, "a")).unwrap();
+    w.after_crash = true;
+    w.run().unwrap();
+    assert_eq!(w.text(Right, "a"), "new text");
+}
+
+#[test]
+fn a_disk_that_cannot_keep_the_data_calls_for_a_check() {
+    let trouble = |kind| Err(io::Error::new(kind, "trouble"));
+    for (kind, why) in [
+        (
+            ErrorKind::Other,
+            Pause::WriteFailed(Right, "trouble".into()),
+        ),
+        (ErrorKind::StorageFull, Pause::DiskFull(Right)),
+    ] {
+        // The error comes after the last file, then in the middle of the second one.
+        for (slow_file, pending) in [(1, 0), (2, 1)] {
+            let mut w = World::new(&[(Left, "a", "aaa"), (Left, "b", "bbb"), (Right, "c", "c")]);
+            w.tick(Left, &["a", "b"]);
+            let mut files = 0;
+            let mut probe = Probe {
+                on_write: Some(Box::new(|_| {
+                    files += 1;
+                    if files == slow_file {
+                        std::thread::sleep(FLUSH_PAUSE + Duration::from_millis(20));
+                    }
+                    Ok(())
+                })),
+                flushes: vec![trouble(kind)],
+                ..Probe::default()
+            };
+            let result = w.run_with(&mut probe, &Progress::default());
+            assert_eq!(probe.flushed, 1, "a second try would hide the error");
+            drop(probe);
+            assert_eq!(result, Err(why.clone()));
+            assert!(w.after_crash);
+            assert_eq!(Tally::of(&w.jobs).pending(), pending);
+            // The copy was damaged, and the disk is still in trouble.
+            w.write(Right, "a", b"\0\0\0", 1000);
+            let mut probe = Probe {
+                flushes: vec![trouble(kind)],
+                ..Probe::default()
+            };
+            let result = w.run_with(&mut probe, &Progress::default());
+            assert_eq!(result, Err(why.clone()));
+            assert!(w.after_crash);
+            w.run().unwrap();
+            assert_eq!(w.text(Right, "a"), "aaa");
+            assert_eq!(w.text(Right, "b"), "bbb");
+        }
+    }
+}
+
+#[test]
+fn small_files_are_flushed_while_a_large_one_is_copied() {
+    let mut w = World::new(&[(Left, "a", "aaa")]);
+    w.write(Left, "b", &big(3), 1000);
+    w.compare();
+    w.tick(Left, &["a", "b"]);
+    let mut probe = Probe {
+        on_write: Some(Box::new(|at| {
+            if at == BLOCK as u64 {
+                std::thread::sleep(FLUSH_PAUSE + Duration::from_millis(20));
+            }
+            Ok(())
+        })),
+        flushes: vec![Err(io::Error::other("trouble"))],
+        ..Probe::default()
+    };
+    let result = w.run_with(&mut probe, &Progress::default());
+    drop(probe);
+    assert!(matches!(result, Err(Pause::WriteFailed(..))));
+    assert_eq!(w.jobs[1].written, 2 * BLOCK as u64);
+    w.run().unwrap();
+    assert_eq!(fs::read(w.at(Right, "b")).unwrap(), big(3));
+}
+
+#[test]
+fn an_empty_folder_is_filled_again_if_the_user_agrees() {
+    let mut w = World::new(&[
+        (Left, "a", "aaa"),
+        (Left, "b", "bbb"),
+        (Left, "c", "new text"),
+        (Right, "c", "old"),
+        (Right, "own", "x"),
+    ]);
+    w.tick(Left, &["a", "b"]);
+    w.run().unwrap();
+    // Copied long ago, so it would not be checked after a crash.
+    w.jobs[0].finished_at -= 1000;
+    w.tick(Left, &["c"]);
+    for name in ["a", "b", "c", "own"] {
+        fs::remove_file(w.at(Right, name)).unwrap();
+    }
+    for crashed in [false, true] {
+        w.after_crash = crashed;
+        assert_eq!(w.run(), Err(Pause::RootEmpty(Right)));
+    }
+    w.emptied = true;
+    w.run().unwrap();
+    assert_eq!(w.text(Right, "a"), "aaa");
+    assert_eq!(w.text(Right, "b"), "bbb");
+    assert_eq!(w.text(Right, "c"), "new text");
+}
+
+#[test]
+fn the_old_file_survives_a_failed_swap() {
+    // What the renames do: work, fail, or work and report an error.
+    type Rename = fn(&Path, &Path) -> io::Result<()>;
+    let works: Rename = |a, b| fs::rename(a, b);
+    let fails: Rename = |_, _| Err(io::Error::other("trouble"));
+    let lies: Rename = |a, b| fs::rename(a, b).and_then(|()| Err(io::Error::other("trouble")));
+    for (link, steps, new_in_place) in [
+        (true, vec![lies], true),
+        (true, vec![fails, fails], false),
+        (true, vec![fails, lies], false),
+        (false, vec![works, fails], false),
+        (false, vec![works, lies], true),
+        (false, vec![lies], false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let [part, target, old] = ["part", "target", "old"].map(|n| dir.path().join(n));
+        fs::write(&part, "new").unwrap();
+        fs::write(&target, "old").unwrap();
+        // A link cannot be made to an existing name, so this forces the other way.
+        if !link {
+            fs::write(&old, "in the way").unwrap();
+        }
+        let left = std::cell::RefCell::new(steps.into_iter());
+        let result = swap(&part, &target, &old, &|a, b| {
+            let step = left.borrow_mut().next();
+            step.map_or_else(|| fs::rename(a, b), |step| step(a, b))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "trouble");
+        let text = |path: &Path| fs::read_to_string(path).ok();
+        if new_in_place {
+            assert_eq!(text(&target).unwrap(), "new");
+            assert_eq!(text(&old).unwrap(), "old");
+        } else {
+            assert_eq!(text(&target).unwrap(), "old");
+        }
+    }
+}
+
+#[test]
+fn replaced_files_do_not_push_each_other_out() {
+    let mut w = World::new(&[(Left, "a", "new text"), (Right, "a", "old")]);
+    w.write(Right, ".dir_sync_old/run/a", b"older", 1000);
+    w.write(Right, ".dir_sync_old/run/a (2)", b"oldest", 1000);
+    w.tick(Left, &["a"]);
+    w.run().unwrap();
+    assert_eq!(w.text(Right, ".dir_sync_old/run/a"), "older");
+    assert_eq!(w.text(Right, ".dir_sync_old/run/a (2)"), "oldest");
+    assert_eq!(w.text(Right, ".dir_sync_old/run/a (3)"), "old");
 }
 
 #[test]
@@ -893,7 +1138,7 @@ fn hashes_of_changed_files_are_forgotten() {
         session: "t",
         backup: None,
         verify: false,
-        after_crash: false,
+        start: Start::Normal,
         progress: &Progress::default(),
         hashes: &hashes,
     };
@@ -918,7 +1163,7 @@ fn leftover_parts_are_removed_on_request() {
         session: "t",
         backup: None,
         verify: false,
-        after_crash: false,
+        start: Start::Normal,
         progress: &Progress::default(),
         hashes: &NoStore,
     };

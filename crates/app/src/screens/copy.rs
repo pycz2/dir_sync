@@ -40,6 +40,13 @@ pub fn show(
         } else if let Some(pause) = pause.filter(|p| **p != Pause::User) {
             note(ui, Palette::of(ui).orange, |ui| {
                 ui.label(lang.pause(pause));
+                if matches!(pause, Pause::RootEmpty(_)) {
+                    from_right(ui, |ui| {
+                        if button(ui, lang.t(Text::DiskIsHere), true).clicked() {
+                            cmd = Some(Cmd::ContinueEmptied);
+                        }
+                    });
+                }
             });
         } else if work.after_crash {
             note(ui, Palette::of(ui).orange, |ui| {

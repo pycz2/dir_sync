@@ -107,13 +107,12 @@ fn offsets(size: u64, count: u64) -> Vec<u64> {
 /// Reads 16 pieces, or everything if `whole` is set. `go_on` gets the size of
 /// each piece before it is read and can end the work.
 pub fn same_start(
-    a: &Path,
-    b: &Path,
+    mut a: File,
+    mut b: File,
     size: u64,
     whole: bool,
     go_on: &dyn Fn(u64) -> bool,
 ) -> io::Result<bool> {
-    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
     let step = if whole { BLOCK } else { PIECE };
     let (mut buf_a, mut buf_b) = (vec![0; step], vec![0; step]);
     let starts: Vec<u64> = if whole {
@@ -173,7 +172,8 @@ mod tests {
         assert_eq!(progress.snapshot().bytes_done, data.len() as u64);
         progress.stop();
         assert!(hash_file(&path, &progress).is_err());
-        assert!(same_start(&path, &path, 10, true, &|_| false).is_err());
+        let open = || File::open(&path).unwrap();
+        assert!(same_start(open(), open(), 10, true, &|_| false).is_err());
     }
 
     #[test]
@@ -200,19 +200,22 @@ mod tests {
         let long: Vec<u8> = (0..3 * BLOCK).map(|i| (i % 251) as u8).collect();
         fs::write(&a, &long).unwrap();
         fs::write(&b, &long[..2 * BLOCK]).unwrap();
-        let go_on = |_| true;
+        let same = |size, whole| {
+            let open = |path| File::open(path).unwrap();
+            same_start(open(&a), open(&b), size, whole, &|_| true).unwrap()
+        };
         let size = 2 * BLOCK as u64;
         for whole in [false, true] {
-            assert!(same_start(&a, &b, size, whole, &go_on).unwrap());
-            assert!(same_start(&a, &b, 0, whole, &go_on).unwrap());
+            assert!(same(size, whole));
+            assert!(same(0, whole));
             // Shorter than it claims to be.
-            assert!(!same_start(&a, &b, size + 10, whole, &go_on).unwrap());
+            assert!(!same(size + 10, whole));
         }
         let mut other = long[..2 * BLOCK].to_vec();
         *other.last_mut().unwrap() ^= 1;
         fs::write(&b, &other).unwrap();
-        assert!(!same_start(&a, &b, size, false, &go_on).unwrap());
-        assert!(!same_start(&a, &b, size, true, &go_on).unwrap());
+        assert!(!same(size, false));
+        assert!(!same(size, true));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use dir_sync_core::model::{Class, Kind, NodeId, Side, Status, Tree};
 use dir_sync_core::plan::{Action, Label, Plan, Totals};
 use dir_sync_core::progress::Progress;
 use dir_sync_core::store::{Session, State, StoreError};
-use dir_sync_core::sync::{Setup, remove_parts};
+use dir_sync_core::sync::{Setup, Start, remove_parts};
 use dir_sync_core::view::{Filter, Rows, Ticks, class_of};
 use serde::{Deserialize, Serialize};
 
@@ -412,7 +412,7 @@ impl Workspace {
             session: &info.id,
             backup: None,
             verify: false,
-            after_crash: false,
+            start: Start::Normal,
             progress: &progress,
             hashes: &NoStore,
         };

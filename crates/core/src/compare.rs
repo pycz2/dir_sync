@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -438,8 +439,9 @@ impl<'a> Contents<'a> {
             progress.set_current(self.tree.display_path(task.node));
             let before = progress.bytes_done.load(Relaxed);
             let start = |whole: bool, go_on: &dyn Fn(u64) -> bool| {
-                let [left, right] = Side::BOTH.map(|side| self.path(task.node, side));
-                hash::same_start(&left, &right, task.size, whole, go_on)
+                let open = |side| File::open(self.path(task.node, side));
+                let (left, right) = (open(Side::Left)?, open(Side::Right)?);
+                hash::same_start(left, right, task.size, whole, go_on)
             };
             // A few pieces tell most changed files from cut-off ones.
             let cut_off = start(false, &|_| !progress.stopped()).and_then(|alike| {

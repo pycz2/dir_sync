@@ -13,7 +13,7 @@ use dir_sync_core::jobs::Tally;
 use dir_sync_core::model::Side;
 use dir_sync_core::progress::Snapshot;
 use dir_sync_core::store::{Library, Listed, NewSession, Session, State, StoreError};
-use dir_sync_core::sync::{Pause, Stop};
+use dir_sync_core::sync::{Pause, Start, Stop};
 use eframe::egui::{self, CentralPanel, Frame, Margin, Panel, Ui};
 
 use crate::disks;
@@ -49,6 +49,8 @@ pub enum Cmd {
     StartCopy,
     PauseCopy,
     ContinueCopy,
+    /// Continue although a root folder is empty.
+    ContinueEmptied,
     RetrySkipped,
     /// Pick a new path for a folder of the open session.
     Relink(Side),
@@ -476,6 +478,7 @@ impl App {
                 }
             }
             Cmd::ContinueCopy => self.start_copy(),
+            Cmd::ContinueEmptied => self.start_copy_after(Start::Emptied),
             Cmd::RetrySkipped => {
                 if let Some(work) = &mut self.work {
                     work.retry_skipped();
@@ -599,6 +602,15 @@ impl App {
     }
 
     fn start_copy(&mut self) {
+        let crashed = self.work.as_ref().is_some_and(|work| work.after_crash);
+        self.start_copy_after(if crashed {
+            Start::AfterCrash
+        } else {
+            Start::Normal
+        });
+    }
+
+    fn start_copy_after(&mut self, start: Start) {
         let Some(work) = &mut self.work else { return };
         let started = work.set_state(State::Running).and_then(|()| {
             CopyTask::start(
@@ -607,7 +619,7 @@ impl App {
                 work.tree.clone(),
                 self.hashes.clone(),
                 work.jobs.clone(),
-                work.after_crash,
+                start,
                 run_name(),
             )
         });

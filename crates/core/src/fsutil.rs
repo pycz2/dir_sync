@@ -69,27 +69,37 @@ pub fn free_space(path: &Path) -> Option<u64> {
 pub fn flush_disk(path: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     #[cfg(target_os = "macos")]
-    unsafe fn flush(fd: i32) -> i32 {
-        unsafe extern "C" {
-            fn fsync_volume_np(fd: i32, flags: i32) -> i32;
-        }
-        const FULL_AND_WAIT: i32 = 1 | 2;
-        unsafe { fsync_volume_np(fd, FULL_AND_WAIT) }
+    unsafe extern "C" {
+        fn fsync_volume_np(fd: i32, flags: i32) -> i32;
     }
-    #[cfg(target_os = "linux")]
-    use libc::syncfs as flush;
 
     let folder = fs::File::open(path)?;
+    let fd = folder.as_raw_fd();
+    // This one returns the error itself and does not touch `errno`.
+    #[cfg(target_os = "macos")]
+    let code = {
+        const FULL_AND_WAIT: i32 = 1 | 2;
+        // SAFETY: the descriptor is open until the end of this function.
+        unsafe { fsync_volume_np(fd, FULL_AND_WAIT) }
+    };
+    #[cfg(target_os = "linux")]
     // SAFETY: the descriptor is open until the end of this function.
-    if unsafe { flush(folder.as_raw_fd()) } == 0 {
-        return Ok(());
+    let code = match unsafe { libc::syncfs(fd) } {
+        0 => 0,
+        _ => io::Error::last_os_error().raw_os_error().unwrap_or(0),
+    };
+    if lost_data(code) {
+        return Err(io::Error::from_raw_os_error(code));
     }
-    let err = io::Error::last_os_error();
-    match err.raw_os_error() {
-        // Some network and foreign disks cannot do this.
-        Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY | libc::ENOSYS | libc::EPERM) => Ok(()),
-        _ => Err(err),
-    }
+    Ok(())
+}
+
+/// Tells lost data from disks that simply cannot flush on request. Many
+/// network and foreign disks are like that, and their users should not wait.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn lost_data(code: i32) -> bool {
+    use libc::{EDQUOT, EIO, ENODEV, ENOSPC, ENXIO, EROFS, ESTALE, ETIMEDOUT};
+    [EIO, ENOSPC, EDQUOT, EROFS, ENXIO, ENODEV, ESTALE, ETIMEDOUT].contains(&code)
 }
 
 /// Windows lets only administrators do this. It writes files out within seconds anyway.
@@ -219,7 +229,12 @@ mod tests {
         assert!(volume_id(&dir.path().join("none")).is_err());
         flush_disk(dir.path()).unwrap();
         #[cfg(unix)]
-        assert!(flush_disk(&dir.path().join("none")).is_err());
+        {
+            assert!(flush_disk(&dir.path().join("none")).is_err());
+            // Not a real disk, so there is nothing to flush and nothing to lose.
+            flush_disk(Path::new("/dev")).unwrap();
+            assert!(lost_data(libc::EIO) && !lost_data(libc::ENOTSUP) && !lost_data(0));
+        }
     }
 
     #[test]

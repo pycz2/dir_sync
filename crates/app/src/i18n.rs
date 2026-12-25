@@ -144,6 +144,7 @@ texts! {
     ChangePlan: "Изменить план", "Change the plan";
     OnlySkipped: "Только пропущенные", "Only skipped";
     CrashNote: "Копирование оборвалось. Когда продолжите, программа проверит последние копии.", "The copying was cut off. The latest copies will be checked when you continue.";
+    DiskIsHere: "Диск подключён, продолжить", "The disk is connected, continue";
     Waiting: "ждёт", "waiting";
     Language: "Язык", "Language";
     SystemLanguage: "Как в системе", "Same as the system";

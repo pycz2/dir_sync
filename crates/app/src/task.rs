@@ -11,7 +11,7 @@ use dir_sync_core::jobs::Job;
 use dir_sync_core::model::Tree;
 use dir_sync_core::progress::{Progress, Snapshot};
 use dir_sync_core::store::{Info, Library, Session, StoreError};
-use dir_sync_core::sync::{self, Pause, Setup, Sink, Stop};
+use dir_sync_core::sync::{self, Pause, Setup, Sink, Start, Stop};
 
 /// Deeply nested folders need more than the usual two megabytes.
 const STACK: usize = 64 * 1024 * 1024;
@@ -91,7 +91,7 @@ impl CopyTask {
         tree: Arc<Tree>,
         hashes: Arc<dyn HashStore + Send + Sync>,
         mut jobs: Vec<Job>,
-        after_crash: bool,
+        start: Start,
         run_name: String,
     ) -> Result<Self, StoreError> {
         let session = library.load(&info.id)?;
@@ -102,7 +102,7 @@ impl CopyTask {
             let saved = reporter.session.save_jobs(&jobs);
             saved.map_err(|e| Stop {
                 why: Pause::Store(e.0),
-                recheck: after_crash,
+                recheck: start != Start::Normal,
             })?;
             let setup = Setup {
                 tree: &tree,
@@ -111,7 +111,7 @@ impl CopyTask {
                 session: &info.id,
                 backup: info.backup.then_some(run_name.as_str()),
                 verify: info.verify,
-                after_crash,
+                start,
                 progress,
                 hashes: hashes.as_ref(),
             };
